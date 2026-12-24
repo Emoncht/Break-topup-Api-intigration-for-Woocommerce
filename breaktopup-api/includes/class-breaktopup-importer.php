@@ -250,7 +250,7 @@ class Breaktopup_Importer {
             $servers_json = '[]';
         }
         $max_quantity = max(1, isset($game['maxQuantity']) ? (int) $game['maxQuantity'] : 1);
-        $image_url    = (isset($game['image']) && is_scalar($game['image'])) ? esc_url_raw((string) $game['image']) : '';
+        $image_url    = (isset($game['image']) && is_scalar($game['image'])) ? esc_url_raw((string) $game['image'], ['https']) : '';
         $prices_at    = (isset($game['pricesAt']) && is_scalar($game['pricesAt'])) ? sanitize_text_field((string) $game['pricesAt']) : '';
         $stale_flag   = $this->to_yes_no($game['stale'] ?? false);
         $last_sync_at = gmdate('c');
@@ -366,15 +366,21 @@ class Breaktopup_Importer {
         $created  = 0;
 
         foreach ($packs_to_create as $pack) {
-            $cost_usd = (float) $pack['price'];
-            $price    = (float) $settings->calculate_sell_price_bdt($cost_usd);
+            $cost_usd      = (float) $pack['price'];
+            $price         = (float) $settings->calculate_sell_price_bdt($cost_usd);
+            $valid_pricing = is_finite($cost_usd) && $cost_usd > 0 && is_finite($price) && $price > 0;
 
             $variation = new WC_Product_Variation();
             $variation->set_parent_id($parent_id);
             $variation->set_attributes([$attribute_key => $pack['name']]);
             $variation->set_virtual(true);
-            $variation->set_status('publish');
-            $variation->set_regular_price(wc_format_decimal($price, wc_get_price_decimals()));
+            if ($valid_pricing) {
+                $variation->set_status('publish');
+                $variation->set_regular_price(wc_format_decimal($price, wc_get_price_decimals()));
+            } else {
+                $variation->set_status('draft');
+                $variation->set_stock_status('outofstock');
+            }
 
             $variation_id = (int) $variation->save();
             if ($variation_id <= 0) {
@@ -542,8 +548,9 @@ class Breaktopup_Importer {
         $category_id = isset($options['category_id']) ? absint($options['category_id']) : 0;
         $sideload_img = !empty($options['sideload_image']);
 
-        $cost_usd = (isset($item['price']) && is_numeric($item['price'])) ? (float) $item['price'] : 0.0;
-        $price    = (float) $settings->calculate_sell_price_bdt($cost_usd);
+        $cost_usd      = (isset($item['price']) && is_numeric($item['price'])) ? (float) $item['price'] : 0.0;
+        $price         = (float) $settings->calculate_sell_price_bdt($cost_usd);
+        $valid_pricing = is_finite($cost_usd) && $cost_usd > 0 && is_finite($price) && $price > 0;
 
         $pack_id = '';
         if (!empty($game['packs']) && is_array($game['packs'])) {
@@ -564,9 +571,14 @@ class Breaktopup_Importer {
 
         $product = new WC_Product_Simple();
         $product->set_name($name);
-        $product->set_status($post_status);
         $product->set_virtual(true);
-        $product->set_regular_price(wc_format_decimal($price, wc_get_price_decimals()));
+        if ($valid_pricing) {
+            $product->set_status($post_status);
+            $product->set_regular_price(wc_format_decimal($price, wc_get_price_decimals()));
+        } else {
+            $product->set_status('draft');
+            $product->set_stock_status('outofstock');
+        }
         if ($category_id > 0 && method_exists($product, 'set_category_ids')) {
             $product->set_category_ids([$category_id]);
         }
@@ -583,7 +595,7 @@ class Breaktopup_Importer {
             $servers_json = '[]';
         }
         $prices_at = (isset($detail['pricesAt']) && is_scalar($detail['pricesAt'])) ? sanitize_text_field((string) $detail['pricesAt']) : '';
-        $image_url = (isset($detail['image']) && is_scalar($detail['image'])) ? esc_url_raw((string) $detail['image']) : '';
+        $image_url = (isset($detail['image']) && is_scalar($detail['image'])) ? esc_url_raw((string) $detail['image'], ['https']) : '';
 
         update_post_meta($new_id, '_bt_product_id', $canonical_pid);
         update_post_meta($new_id, '_bt_pack_id', $pack_id);
@@ -742,8 +754,23 @@ class Breaktopup_Importer {
             return $this->import_failure(sprintf('WooCommerce product/variation #%d was not found.', $wc_target_id));
         }
 
-        if (method_exists($target_product, 'is_type') && $target_product->is_type('variable')) {
-            return $this->import_failure('Select a specific variation inside this variable product to attach this pack.');
+        if (!method_exists($target_product, 'is_type') || !$target_product->is_type(['simple', 'variation'])) {
+            return $this->import_failure('Target must be a simple product or a specific product variation.');
+        }
+
+        $target_status = method_exists($target_product, 'get_status') ? (string) $target_product->get_status() : '';
+        if (in_array($target_status, ['trash', 'auto-draft'], true)) {
+            return $this->import_failure('Cannot attach to a trashed or auto-draft product/variation.');
+        }
+
+        $parent_id = ($target_product->is_type('variation') && method_exists($target_product, 'get_parent_id'))
+            ? (int) $target_product->get_parent_id()
+            : $wc_target_id;
+
+        if (function_exists('current_user_can') && ((function_exists('is_user_logged_in') && is_user_logged_in()) || (function_exists('wp_doing_ajax') && wp_doing_ajax()))) {
+            if (!current_user_can('edit_post', $wc_target_id) || ($parent_id > 0 && $parent_id !== $wc_target_id && !current_user_can('edit_post', $parent_id))) {
+                return $this->import_failure('You do not have permission to edit this WooCommerce product.');
+            }
         }
 
         $item = !empty($options['product_row']) && is_array($options['product_row']) ? $options['product_row'] : null;
@@ -770,6 +797,11 @@ class Breaktopup_Importer {
         }
 
         $canonical_pid = (isset($item['productId']) && is_scalar($item['productId'])) ? sanitize_text_field((string) $item['productId']) : $bt_product_id;
+        $existing_pid  = $this->find_existing_product_by_product_id($canonical_pid);
+        if ($existing_pid > 0 && $existing_pid !== $wc_target_id && empty($options['allow_relink'])) {
+            return $this->import_failure(sprintf('BreakTopup product "%s" is already mapped to WooCommerce item #%d.', $canonical_pid, $existing_pid));
+        }
+
         $game_id       = (isset($item['gameId']) && is_scalar($item['gameId'])) ? sanitize_text_field((string) $item['gameId']) : '';
         $game          = !empty($options['game']) && is_array($options['game']) ? $options['game'] : [];
 
@@ -797,12 +829,15 @@ class Breaktopup_Importer {
             $pack_id = sanitize_text_field((string) $item['packId']);
         }
 
-        $parent_id = (method_exists($target_product, 'is_type') && $target_product->is_type('variation') && method_exists($target_product, 'get_parent_id'))
-            ? (int) $target_product->get_parent_id()
-            : $wc_target_id;
         $sync_game_meta = !array_key_exists('sync_game_meta', $options) || !empty($options['sync_game_meta']);
 
         if ($sync_game_meta && $parent_id > 0) {
+            if ($game_id !== '') {
+                $existing_parent_game = trim((string) get_post_meta($parent_id, '_bt_game_id', true));
+                if ($existing_parent_game !== '' && strcasecmp($existing_parent_game, $game_id) !== 0 && empty($options['allow_relink'])) {
+                    return $this->import_failure(sprintf('Parent product #%d is already mapped to game "%s".', $parent_id, $existing_parent_game));
+                }
+            }
             $detail = !empty($game) ? array_merge($item, $game) : $item;
             if ($game_id !== '' && empty($detail['id'])) {
                 $detail['id'] = $game_id;
@@ -1041,6 +1076,17 @@ class Breaktopup_Importer {
             return $this->import_failure(sprintf('Product #%d is not a WooCommerce variable product.', $wc_parent_id));
         }
 
+        $parent_status = method_exists($parent, 'get_status') ? (string) $parent->get_status() : '';
+        if (in_array($parent_status, ['trash', 'auto-draft'], true)) {
+            return $this->import_failure('Cannot attach to a trashed or auto-draft variable product.');
+        }
+
+        if (function_exists('current_user_can') && ((function_exists('is_user_logged_in') && is_user_logged_in()) || (function_exists('wp_doing_ajax') && wp_doing_ajax()))) {
+            if (!current_user_can('edit_post', $wc_parent_id)) {
+                return $this->import_failure('You do not have permission to edit this WooCommerce product.');
+            }
+        }
+
         $game_result = Breaktopup_API::instance()->get_game($game_id);
         if (empty($game_result['ok'])) {
             return $this->import_failure('Could not load game from BreakTopup: ' . $this->format_api_error($game_result));
@@ -1052,9 +1098,6 @@ class Breaktopup_Importer {
 
         if (empty($game['id'])) {
             $game['id'] = $game_id;
-        }
-        if (class_exists('Breaktopup_Product') && method_exists(Breaktopup_Product::instance(), 'apply_game_metadata')) {
-            Breaktopup_Product::instance()->apply_game_metadata($wc_parent_id, $game);
         }
 
         $packs_by_pid = [];
@@ -1068,20 +1111,29 @@ class Breaktopup_Importer {
             }
         }
 
-        $keep_prices  = !empty($options['keep_prices']);
-        $updated      = 0;
-        $created      = 0;
-        $mapped_pids  = [];
-        $now          = gmdate('c');
-        $prod_helper  = class_exists('Breaktopup_Product') ? Breaktopup_Product::instance() : null;
+        if (!is_array($mappings)) {
+            $mappings = [];
+        }
+        if (count($mappings) > 500) {
+            return $this->import_failure('Too many variation mappings supplied (maximum 500).');
+        }
 
-        foreach ((array) $mappings as $map) {
+        $allow_relink   = !empty($options['allow_relink']);
+        $validated_maps = [];
+        $seen_vids      = [];
+        $seen_pids      = [];
+        $can_check_caps = function_exists('current_user_can') && ((function_exists('is_user_logged_in') && is_user_logged_in()) || (function_exists('wp_doing_ajax') && wp_doing_ajax()));
+
+        foreach ($mappings as $map) {
             if (!is_array($map)) {
                 continue;
             }
             $vid    = isset($map['variation_id']) ? absint($map['variation_id']) : 0;
-            $bt_pid = isset($map['bt_product_id']) ? sanitize_text_field((string) $map['bt_product_id']) : '';
+            $bt_pid = isset($map['bt_product_id']) && is_scalar($map['bt_product_id']) ? sanitize_text_field((string) $map['bt_product_id']) : '';
             if ($vid <= 0 || $bt_pid === '') {
+                continue;
+            }
+            if (isset($seen_vids[$vid])) {
                 continue;
             }
             $pack = $packs_by_pid[strtolower($bt_pid)] ?? null;
@@ -1089,8 +1141,58 @@ class Breaktopup_Importer {
                 continue;
             }
             $canonical_pid = sanitize_text_field((string) $pack['productId']);
-            $pack_id       = (isset($pack['id']) && is_scalar($pack['id'])) ? sanitize_text_field((string) $pack['id']) : '';
-            $cost_usd      = (isset($pack['price']) && is_numeric($pack['price'])) ? (float) $pack['price'] : 0.0;
+            $pid_lower     = strtolower($canonical_pid);
+            if (isset($seen_pids[$pid_lower])) {
+                continue;
+            }
+
+            $var = wc_get_product($vid);
+            if (
+                !$var
+                || !method_exists($var, 'is_type')
+                || !$var->is_type('variation')
+                || !method_exists($var, 'get_parent_id')
+                || (int) $var->get_parent_id() !== $wc_parent_id
+                || in_array((string) $var->get_status(), ['trash', 'auto-draft'], true)
+            ) {
+                return $this->import_failure(sprintf('Variation #%d does not belong to product #%d or is invalid.', $vid, $wc_parent_id));
+            }
+
+            if ($can_check_caps && !current_user_can('edit_post', $vid)) {
+                return $this->import_failure(sprintf('You do not have permission to edit variation #%d.', $vid));
+            }
+
+            $existing_pid = $this->find_existing_product_by_product_id($canonical_pid);
+            if ($existing_pid > 0 && $existing_pid !== $vid && !$allow_relink) {
+                return $this->import_failure(sprintf('BreakTopup product "%s" is already mapped to WooCommerce item #%d.', $canonical_pid, $existing_pid));
+            }
+
+            $seen_vids[$vid]       = true;
+            $seen_pids[$pid_lower] = true;
+            $validated_maps[]      = [
+                'vid'           => $vid,
+                'canonical_pid' => $canonical_pid,
+                'pack_id'       => (isset($pack['id']) && is_scalar($pack['id'])) ? sanitize_text_field((string) $pack['id']) : '',
+                'cost_usd'      => (isset($pack['price']) && is_numeric($pack['price'])) ? (float) $pack['price'] : 0.0,
+            ];
+        }
+
+        if (class_exists('Breaktopup_Product') && method_exists(Breaktopup_Product::instance(), 'apply_game_metadata')) {
+            Breaktopup_Product::instance()->apply_game_metadata($wc_parent_id, $game);
+        }
+
+        $keep_prices  = !empty($options['keep_prices']);
+        $updated      = 0;
+        $created      = 0;
+        $mapped_pids  = [];
+        $now          = gmdate('c');
+        $prod_helper  = class_exists('Breaktopup_Product') ? Breaktopup_Product::instance() : null;
+
+        foreach ($validated_maps as $vmap) {
+            $vid           = $vmap['vid'];
+            $canonical_pid = $vmap['canonical_pid'];
+            $pack_id       = $vmap['pack_id'];
+            $cost_usd      = $vmap['cost_usd'];
 
             update_post_meta($vid, '_bt_product_id', $canonical_pid);
             update_post_meta($vid, '_bt_pack_id', $pack_id);
@@ -1259,19 +1361,100 @@ class Breaktopup_Importer {
      */
     private function maybe_sideload_image($post_id, $url, $desc = '') {
         $post_id = absint($post_id);
-        $url     = esc_url_raw((string) $url);
+        $url     = esc_url_raw((string) $url, ['https']);
         if ($post_id <= 0 || $url === '') {
             return;
         }
-        if (function_exists('media_sideload_image') && function_exists('set_post_thumbnail')) {
-            try {
-                $att_id = media_sideload_image($url, $post_id, sanitize_text_field((string) $desc), 'id');
-                if (is_int($att_id) && $att_id > 0) {
-                    set_post_thumbnail($post_id, $att_id);
+        if (function_exists('wp_http_validate_url') && !wp_http_validate_url($url)) {
+            $this->log('warning', 'Image sideload rejected invalid URL.', ['post_id' => $post_id]);
+            return;
+        }
+        if (defined('ABSPATH')) {
+            foreach (['media.php', 'file.php', 'image.php'] as $inc) {
+                $path = ABSPATH . 'wp-admin/includes/' . $inc;
+                if (file_exists($path)) {
+                    require_once $path;
                 }
-            } catch (\Throwable $e) {
-                unset($e);
             }
+        }
+        if (!function_exists('wp_safe_remote_get') || !function_exists('media_handle_sideload') || !function_exists('wp_tempnam')) {
+            $this->log('warning', 'Image sideload skipped: WordPress media helpers unavailable.', ['post_id' => $post_id]);
+            return;
+        }
+
+        $response = wp_safe_remote_get($url, [
+            'timeout'             => 10,
+            'redirection'         => 0,
+            'limit_response_size' => 5242880,
+        ]);
+        if (is_wp_error($response)) {
+            $this->log('warning', 'Image sideload download failed.', [
+                'post_id' => $post_id,
+                'error'   => $response->get_error_message(),
+            ]);
+            return;
+        }
+        if ((int) wp_remote_retrieve_response_code($response) !== 200) {
+            $this->log('warning', 'Image sideload returned non-200 status.', [
+                'post_id' => $post_id,
+                'status'  => (int) wp_remote_retrieve_response_code($response),
+            ]);
+            return;
+        }
+
+        $body = wp_remote_retrieve_body($response);
+        if (!is_string($body) || $body === '') {
+            $this->log('warning', 'Image sideload returned empty body.', ['post_id' => $post_id]);
+            return;
+        }
+
+        $url_path = (string) wp_parse_url($url, PHP_URL_PATH);
+        $filename = sanitize_file_name(wp_basename($url_path));
+        if ($filename === '' || strpos($filename, '.') === false) {
+            $filename = 'breaktopup-image.jpg';
+        }
+
+        $tmp = wp_tempnam($filename);
+        if (!$tmp || @file_put_contents($tmp, $body) === false) {
+            if ($tmp && file_exists($tmp)) {
+                @unlink($tmp);
+            }
+            $this->log('warning', 'Image sideload failed to write temporary file.', ['post_id' => $post_id]);
+            return;
+        }
+
+        $allowed_mimes = [
+            'jpg|jpeg|jpe' => 'image/jpeg',
+            'png'          => 'image/png',
+            'gif'          => 'image/gif',
+            'webp'         => 'image/webp',
+        ];
+        $checked  = function_exists('wp_check_filetype_and_ext') ? wp_check_filetype_and_ext($tmp, $filename, $allowed_mimes) : ['type' => false, 'ext' => false];
+        $img_info = @getimagesize($tmp);
+        if (empty($checked['type']) || empty($checked['ext']) || !is_array($img_info) || empty($img_info[0]) || empty($img_info[1])) {
+            @unlink($tmp);
+            $this->log('warning', 'Image sideload rejected non-image or invalid image file.', ['post_id' => $post_id]);
+            return;
+        }
+
+        $file_array = [
+            'name'     => $filename,
+            'tmp_name' => $tmp,
+        ];
+        $att_id = media_handle_sideload($file_array, $post_id, sanitize_text_field((string) $desc));
+        if (is_wp_error($att_id)) {
+            if (file_exists($tmp)) {
+                @unlink($tmp);
+            }
+            $this->log('warning', 'Image sideload failed during media_handle_sideload.', [
+                'post_id' => $post_id,
+                'error'   => $att_id->get_error_message(),
+            ]);
+            return;
+        }
+
+        if (is_int($att_id) && $att_id > 0 && function_exists('set_post_thumbnail')) {
+            set_post_thumbnail($post_id, $att_id);
         }
     }
 
@@ -1298,6 +1481,9 @@ class Breaktopup_Importer {
             }
             $seen[$game_id] = true;
             $ids[]          = $game_id;
+            if (count($ids) >= 25) {
+                break;
+            }
         }
 
         $imported     = [];
@@ -1383,6 +1569,32 @@ class Breaktopup_Importer {
             'prices_at'      => '',
             'status'         => '',
         ];
+
+        $lock_name  = 'breaktopup_sync_lock';
+        $now_ts     = time();
+        $lock_until = $now_ts + 600;
+        $acquired   = add_option($lock_name, $lock_until, '', 'no');
+        if (!$acquired) {
+            $existing_lock = (int) get_option($lock_name, 0);
+            if ($existing_lock > 0 && $existing_lock < $now_ts) {
+                delete_option($lock_name);
+                $acquired = add_option($lock_name, $lock_until, '', 'no');
+            }
+        }
+        if (!$acquired) {
+            $summary['message'] = 'Price sync is already running.';
+            $summary['status']  = 'skipped: sync lock active';
+            return $summary;
+        }
+
+        try {
+            return $this->run_sync_prices_locked($force, $summary);
+        } finally {
+            delete_option($lock_name);
+        }
+    }
+
+    private function run_sync_prices_locked($force, $summary) {
 
         $settings = Breaktopup_Settings::instance();
         $rate     = (float) $settings->get('usdt_bdt_rate', 0);
@@ -1489,7 +1701,9 @@ class Breaktopup_Importer {
                 $cost   = (isset($row['price']) && is_numeric($row['price'])) ? (float) $row['price'] : 0.0;
                 $manual = $this->is_manual_price($post_id);
 
-                if ($auto_update_prices) {
+                if (!is_finite($cost) || $cost <= 0) {
+                    $errors++;
+                } elseif ($auto_update_prices) {
                     if ($prod_helper && method_exists($prod_helper, 'update_price_from_cost')) {
                         $prod_helper->update_price_from_cost($post_id, $cost, false);
                     }
@@ -1533,15 +1747,16 @@ class Breaktopup_Importer {
             } else {
                 update_post_meta($post_id, '_bt_availability', 'out_of_stock');
 
-                $stock_status = $wc_product->get_stock_status();
+                $fresh_oos    = wc_get_product($post_id);
+                $stock_status = $fresh_oos ? $fresh_oos->get_stock_status() : $wc_product->get_stock_status();
 
-                if ($stock_status !== 'outofstock') {
-                    $wc_product->set_stock_status('outofstock');
-                    $wc_product->save();
+                if ($fresh_oos && $stock_status !== 'outofstock') {
+                    $fresh_oos->set_stock_status('outofstock');
+                    $fresh_oos->save();
                     update_post_meta($post_id, '_bt_auto_stock', 'yes');
                     $out_of_stock++;
-                    if (method_exists($wc_product, 'is_type') && $wc_product->is_type('variation') && method_exists($wc_product, 'get_parent_id')) {
-                        $pid_parent = (int) $wc_product->get_parent_id();
+                    if (method_exists($fresh_oos, 'is_type') && $fresh_oos->is_type('variation') && method_exists($fresh_oos, 'get_parent_id')) {
+                        $pid_parent = (int) $fresh_oos->get_parent_id();
                         if ($pid_parent > 0) {
                             $touched_parents[$pid_parent] = true;
                         }
@@ -1870,11 +2085,18 @@ class Breaktopup_Importer {
         $posts = get_posts([
             'post_type'        => 'product',
             'post_status'      => ['publish', 'draft', 'pending', 'private', 'future'],
-            'posts_per_page'   => 20,
+            'posts_per_page'   => 1,
             'fields'           => 'ids',
             'no_found_rows'    => true,
             'meta_key'         => '_bt_game_id',
             'meta_value'       => $game_id,
+            'tax_query'        => [
+                [
+                    'taxonomy' => 'product_type',
+                    'field'    => 'slug',
+                    'terms'    => 'variable',
+                ],
+            ],
             'orderby'          => 'ID',
             'order'            => 'ASC',
             'suppress_filters' => true,
@@ -1884,15 +2106,7 @@ class Breaktopup_Importer {
             return 0;
         }
 
-        // Only variable products represent a full imported game (ignore single-pack simple products).
-        foreach ($posts as $post_id) {
-            $product = function_exists('wc_get_product') ? wc_get_product((int) $post_id) : null;
-            if ($product && method_exists($product, 'is_type') && $product->is_type('variable')) {
-                return (int) $post_id;
-            }
-        }
-
-        return 0;
+        return (int) $posts[0];
     }
 
     /**
@@ -1905,8 +2119,8 @@ class Breaktopup_Importer {
         global $wpdb;
 
         $found = $wpdb->get_var($wpdb->prepare(
-            "SELECT pm.post_id FROM {$wpdb->postmeta} pm INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_key = '_bt_product_id' AND LOWER(pm.meta_value) = LOWER(%s) AND p.post_type IN ('product','product_variation') AND p.post_status NOT IN ('trash','auto-draft') ORDER BY pm.post_id ASC LIMIT 1",
-            (string) $product_id
+            "SELECT pm.post_id FROM {$wpdb->postmeta} pm INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_key = '_bt_product_id' AND pm.meta_value = %s AND p.post_type IN ('product','product_variation') AND p.post_status NOT IN ('trash','auto-draft') ORDER BY pm.post_id ASC LIMIT 1",
+            strtoupper((string) $product_id)
         ));
 
         return $found ? (int) $found : 0;
@@ -1981,14 +2195,27 @@ class Breaktopup_Importer {
         $out  = [];
         $seen = [];
         foreach ($servers as $server) {
+            if (count($out) >= 200) {
+                break;
+            }
             if (!is_array($server) || !isset($server['value']) || !is_scalar($server['value'])) {
                 continue;
             }
             $value = sanitize_text_field((string) $server['value']);
+            if (function_exists('mb_substr')) {
+                $value = mb_substr($value, 0, 100);
+            } else {
+                $value = substr($value, 0, 100);
+            }
             if ($value === '' || isset($seen[$value])) {
                 continue;
             }
             $label = (isset($server['label']) && is_scalar($server['label'])) ? sanitize_text_field((string) $server['label']) : '';
+            if (function_exists('mb_substr')) {
+                $label = mb_substr($label, 0, 100);
+            } else {
+                $label = substr($label, 0, 100);
+            }
             if ($label === '') {
                 $label = $value;
             }

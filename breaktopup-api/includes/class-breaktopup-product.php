@@ -80,6 +80,18 @@ class Breaktopup_Product {
 		add_action( 'woocommerce_order_item_meta_end', array( $this, 'display_player_meta_customer' ), 10, 4 );
 		add_action( 'woocommerce_order_details_after_order_table', array( $this, 'display_codes_order_details' ), 10, 1 );
 		add_action( 'woocommerce_email_after_order_table', array( $this, 'display_codes_email' ), 10, 4 );
+
+		// Clear auto-stock flag on manual stock status changes.
+		add_action( 'woocommerce_product_set_stock_status', array( $this, 'clear_auto_stock_on_manual_edit' ), 10, 3 );
+		add_action( 'woocommerce_variation_set_stock_status', array( $this, 'clear_auto_stock_on_manual_edit' ), 10, 3 );
+	}
+
+	public function clear_auto_stock_on_manual_edit( $product_id, $stock_status, $product = null ) {
+		unset( $stock_status, $product );
+		$product_id = absint( $product_id );
+		if ( $product_id > 0 ) {
+			update_post_meta( $product_id, '_bt_auto_stock', 'no' );
+		}
 	}
 
 	// ==================================================================
@@ -115,7 +127,7 @@ class Breaktopup_Product {
 	}
 
 	private function has_invisible_chars( $value ) {
-		$matched = preg_match( '/[\x00-\x1F\x7F]|[\x{200B}-\x{200D}\x{FEFF}]/u', (string) $value );
+		$matched = preg_match( '/[\x00-\x1F\x7F]|[\x{0080}-\x{009F}]|[\x{200B}-\x{200F}\x{2028}-\x{202E}\x{2066}-\x{2069}\x{FEFF}]/u', (string) $value );
 		return false === $matched || 1 === $matched;
 	}
 
@@ -126,7 +138,11 @@ class Breaktopup_Product {
 		if ( $raw === '' || $raw === null || ! is_numeric( $raw ) ) {
 			return 0.0;
 		}
-		return round( (float) $raw, 4 );
+		$val = (float) $raw;
+		if ( ! is_finite( $val ) ) {
+			return 0.0;
+		}
+		return round( $val, 4 );
 	}
 
 	private function format_price_bdt( $price ) {
@@ -181,12 +197,18 @@ class Breaktopup_Product {
 			if ( $raw === '' ) {
 				return array();
 			}
-			$decoded = json_decode( $raw, true );
+			if ( strlen( $raw ) > 65536 ) {
+				$raw = substr( $raw, 0, 65536 );
+			}
+			$decoded = json_decode( $raw, true, 4 );
 			if ( is_array( $decoded ) ) {
 				$raw = $decoded;
 			} elseif ( strpos( $raw, '|' ) !== false ) {
 				$items = array();
 				foreach ( preg_split( '/\r\n|\r|\n/', $raw ) as $line ) {
+					if ( count( $items ) >= 200 ) {
+						break;
+					}
 					$line = trim( $line );
 					if ( $line === '' || strpos( $line, '|' ) === false ) {
 						continue;
@@ -206,6 +228,9 @@ class Breaktopup_Product {
 
 		$out = array();
 		foreach ( $raw as $item ) {
+			if ( count( $out ) >= 200 ) {
+				break;
+			}
 			if ( is_string( $item ) || is_numeric( $item ) ) {
 				$item_str = (string) $item;
 				if ( strpos( $item_str, '|' ) !== false ) {
@@ -456,7 +481,7 @@ class Breaktopup_Product {
 			}
 		}
 		if ( array_key_exists( 'image', $game ) && is_scalar( $game['image'] ) && '' !== trim( (string) $game['image'] ) ) {
-			update_post_meta( $post_id, '_bt_image_url', esc_url_raw( (string) $game['image'] ) );
+			update_post_meta( $post_id, '_bt_image_url', esc_url_raw( (string) $game['image'], array( 'https', 'http' ) ) );
 		}
 		if ( array_key_exists( 'pricesAt', $game ) && is_scalar( $game['pricesAt'] ) ) {
 			update_post_meta( $post_id, '_bt_prices_at', sanitize_text_field( (string) $game['pricesAt'] ) );
@@ -654,7 +679,18 @@ class Breaktopup_Product {
 	}
 
 	public function save_product_fields( $post_id, $post = null ) {
+		unset( $post );
 		if ( ! current_user_can( 'edit_products' ) ) {
+			return;
+		}
+		$post_id = absint( $post_id );
+		if ( ! $post_id ) {
+			return;
+		}
+		if ( ( function_exists( 'wp_is_post_autosave' ) && wp_is_post_autosave( $post_id ) ) || ( function_exists( 'wp_is_post_revision' ) && wp_is_post_revision( $post_id ) ) ) {
+			return;
+		}
+		if ( 'product' !== get_post_type( $post_id ) || ! current_user_can( 'edit_post', $post_id ) ) {
 			return;
 		}
 		if ( ! isset( $_POST['breaktopup_product_nonce'] ) ) {
@@ -662,10 +698,6 @@ class Breaktopup_Product {
 		}
 		$nonce = sanitize_text_field( wp_unslash( $_POST['breaktopup_product_nonce'] ) );
 		if ( ! wp_verify_nonce( $nonce, 'breaktopup_save_product' ) ) {
-			return;
-		}
-		$post_id = absint( $post_id );
-		if ( ! $post_id ) {
 			return;
 		}
 
@@ -694,7 +726,7 @@ class Breaktopup_Product {
 		}
 		update_post_meta( $post_id, '_bt_max_quantity', $max_qty );
 
-		$image_url = isset( $_POST['_bt_image_url'] ) ? esc_url_raw( wp_unslash( $_POST['_bt_image_url'] ) ) : '';
+		$image_url = isset( $_POST['_bt_image_url'] ) ? esc_url_raw( wp_unslash( $_POST['_bt_image_url'] ), array( 'https', 'http' ) ) : '';
 		update_post_meta( $post_id, '_bt_image_url', $image_url );
 
 		// Pack-level fields only exist on the simple-product form.
@@ -711,7 +743,7 @@ class Breaktopup_Product {
 			$manual = isset( $_POST['_bt_manual_price'] ) ? 'yes' : 'no';
 			update_post_meta( $post_id, '_bt_manual_price', $manual );
 
-			if ( isset( $_POST['_bt_cost_usd'] ) ) {
+			if ( isset( $_POST['_bt_cost_usd'] ) && is_scalar( $_POST['_bt_cost_usd'] ) && '' !== trim( (string) $_POST['_bt_cost_usd'] ) ) {
 				$cost = $this->parse_decimal( wp_unslash( $_POST['_bt_cost_usd'] ) );
 				$this->update_price_from_cost( $post_id, $cost );
 			}
@@ -723,11 +755,13 @@ class Breaktopup_Product {
 	// ==================================================================
 
 	public function render_variation_fields( $loop, $variation_data, $variation ) {
+		unset( $variation_data );
 		$variation_id = is_object( $variation ) && isset( $variation->ID ) ? (int) $variation->ID : (int) $variation;
+		$parent_id    = function_exists( 'wp_get_post_parent_id' ) ? (int) wp_get_post_parent_id( $variation_id ) : 0;
 		$loop         = (int) $loop;
 
 		echo '<div class="breaktopup-variation-fields">';
-		echo '<input type="hidden" name="breaktopup_variation_nonce" value="' . esc_attr( wp_create_nonce( 'breaktopup_save_variation' ) ) . '" />';
+		echo '<input type="hidden" name="breaktopup_variation_nonce" value="' . esc_attr( wp_create_nonce( 'breaktopup_save_variation_' . $parent_id ) ) . '" />';
 		echo '<p class="form-row form-row-full"><strong>' . esc_html__( 'BreakTopup pack mapping', 'breaktopup-api' ) . '</strong></p>';
 
 		woocommerce_wp_text_input(
@@ -795,13 +829,24 @@ class Breaktopup_Product {
 		if ( ! isset( $_POST['breaktopup_variation_nonce'] ) ) {
 			return;
 		}
-		$nonce = sanitize_text_field( wp_unslash( $_POST['breaktopup_variation_nonce'] ) );
-		if ( ! wp_verify_nonce( $nonce, 'breaktopup_save_variation' ) ) {
-			return;
-		}
 		$variation_id = absint( $variation_id );
 		$loop         = (int) $loop;
 		if ( ! $variation_id ) {
+			return;
+		}
+		$variation = function_exists( 'wc_get_product' ) ? wc_get_product( $variation_id ) : null;
+		if ( ! $variation || ! method_exists( $variation, 'is_type' ) || ! $variation->is_type( 'variation' ) ) {
+			return;
+		}
+		$parent_id = method_exists( $variation, 'get_parent_id' ) ? (int) $variation->get_parent_id() : 0;
+		if ( $parent_id <= 0 || 'product' !== get_post_type( $parent_id ) ) {
+			return;
+		}
+		if ( ! current_user_can( 'edit_post', $variation_id ) || ! current_user_can( 'edit_post', $parent_id ) ) {
+			return;
+		}
+		$nonce = sanitize_text_field( wp_unslash( $_POST['breaktopup_variation_nonce'] ) );
+		if ( ! wp_verify_nonce( $nonce, 'breaktopup_save_variation_' . $parent_id ) ) {
 			return;
 		}
 
@@ -814,21 +859,18 @@ class Breaktopup_Product {
 			return;
 		}
 
-		$variation = function_exists( 'wc_get_product' ) ? wc_get_product( $variation_id ) : null;
-		if ( ! $variation ) {
-			return;
-		}
-
 		$product_id = null !== $posted_product_id ? $this->sanitize_product_id( $posted_product_id ) : (string) $variation->get_meta( '_bt_product_id', true );
 		$pack_id    = null !== $posted_pack_id ? sanitize_text_field( $posted_pack_id ) : (string) $variation->get_meta( '_bt_pack_id', true );
-		$manual     = in_array( strtolower( (string) $posted_manual ), array( 'yes', '1', 'true', 'on' ), true ) ? 'yes' : 'no';
 
 		$variation->update_meta_data( '_bt_product_id', $product_id );
 		$variation->update_meta_data( '_bt_pack_id', $pack_id );
-		$variation->update_meta_data( '_bt_manual_price', $manual );
+		if ( null !== $posted_manual || ( null !== $posted_product_id && isset( $_POST['_bt_manual_price'] ) ) ) {
+			$manual = in_array( strtolower( (string) $posted_manual ), array( 'yes', '1', 'true', 'on' ), true ) ? 'yes' : 'no';
+			$variation->update_meta_data( '_bt_manual_price', $manual );
+		}
 		$variation->save();
 
-		if ( null !== $posted_cost ) {
+		if ( null !== $posted_cost && '' !== trim( (string) $posted_cost ) ) {
 			$this->update_price_from_cost( $variation_id, $this->parse_decimal( $posted_cost ) );
 		}
 	}
@@ -879,9 +921,12 @@ class Breaktopup_Product {
 			return $data;
 		}
 		$variation_id = (int) $variation->get_id();
-		$mapping      = $this->get_mapping( $variation_id );
-		if ( is_array( $mapping ) && ! empty( $mapping['product_id'] ) ) {
-			$data['bt_product_id']   = (string) $mapping['product_id'];
+		$parent_id    = ( is_object( $parent ) && method_exists( $parent, 'get_id' ) )
+			? (int) $parent->get_id()
+			: ( method_exists( $variation, 'get_parent_id' ) ? (int) $variation->get_parent_id() : 0 );
+		$mapping      = $this->get_mapping( $parent_id, $variation_id );
+		if ( is_array( $mapping ) && ! empty( $mapping['bt_product_id'] ) ) {
+			$data['bt_product_id']   = (string) $mapping['bt_product_id'];
 			$data['bt_max_quantity'] = isset( $mapping['max_quantity'] ) ? max( 1, (int) $mapping['max_quantity'] ) : 1;
 		}
 		return $data;
@@ -917,7 +962,9 @@ class Breaktopup_Product {
 		}
 		if ( $plain_text ) {
 			foreach ( $lines as $pair ) {
-				echo "\n" . wp_strip_all_tags( $pair[0] ) . ': ' . wp_strip_all_tags( $pair[1] ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+				$k = preg_replace( '/[\r\n\t]+/', ' ', wp_strip_all_tags( $pair[0] ) );
+				$v = preg_replace( '/[\r\n\t]+/', ' ', wp_strip_all_tags( $pair[1] ) );
+				echo "\n" . $k . ': ' . $v; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 			}
 			return;
 		}
@@ -1190,8 +1237,36 @@ class Breaktopup_Product {
 		return $errors;
 	}
 
+	private function get_cart_mapped_quantity( $bt_product_id, $product_id, $variation_id, $exclude_cart_key = '' ) {
+		if ( ! function_exists( 'WC' ) || ! WC()->cart ) {
+			return 0;
+		}
+		$total = 0;
+		foreach ( WC()->cart->get_cart() as $key => $item ) {
+			if ( '' !== $exclude_cart_key && $key === $exclude_cart_key ) {
+				continue;
+			}
+			$item_mapping = $this->get_cart_item_mapping( $item );
+			$item_bt_pid  = ! empty( $item_mapping['bt_product_id'] ) ? (string) $item_mapping['bt_product_id'] : '';
+			if ( '' !== $bt_product_id && '' !== $item_bt_pid ) {
+				if ( 0 === strcasecmp( $bt_product_id, $item_bt_pid ) ) {
+					$total += isset( $item['quantity'] ) ? (int) $item['quantity'] : 0;
+				}
+			} elseif (
+				isset( $item['product_id'], $item['variation_id'] )
+				&& absint( $item['product_id'] ) === absint( $product_id )
+				&& absint( $item['variation_id'] ) === absint( $variation_id )
+			) {
+				$total += isset( $item['quantity'] ) ? (int) $item['quantity'] : 0;
+			}
+		}
+		return $total;
+	}
+
 	public function validate_add_to_cart( $passed, $product_id, $quantity, $variation_id = 0, $variations = array() ) {
-		$mapping = $this->get_mapping( $product_id, $variation_id ? absint( $variation_id ) : 0 );
+		unset( $variations );
+		$variation_id = $variation_id ? absint( $variation_id ) : 0;
+		$mapping      = $this->get_mapping( $product_id, $variation_id );
 		if ( empty( $mapping['mapped'] ) ) {
 			return $passed;
 		}
@@ -1201,6 +1276,19 @@ class Breaktopup_Product {
 			foreach ( $errors as $error ) {
 				wc_add_notice( $error, 'error' );
 			}
+			return false;
+		}
+		$max          = max( 1, (int) $mapping['max_quantity'] );
+		$existing_qty = $this->get_cart_mapped_quantity( $mapping['bt_product_id'], $product_id, $variation_id );
+		if ( $existing_qty + (int) $quantity > $max ) {
+			wc_add_notice(
+				sprintf(
+					/* translators: %d: maximum quantity */
+					__( 'You can order a maximum of %d total units of this pack per order.', 'breaktopup-api' ),
+					$max
+				),
+				'error'
+			);
 			return false;
 		}
 		return $passed;
@@ -1228,6 +1316,20 @@ class Breaktopup_Product {
 			);
 			return false;
 		}
+		$product_id   = isset( $values['product_id'] ) ? absint( $values['product_id'] ) : 0;
+		$variation_id = isset( $values['variation_id'] ) ? absint( $values['variation_id'] ) : 0;
+		$other_qty    = $this->get_cart_mapped_quantity( $mapping['bt_product_id'], $product_id, $variation_id, (string) $cart_item_key );
+		if ( $other_qty + $q > $max ) {
+			wc_add_notice(
+				sprintf(
+					/* translators: %d: maximum quantity */
+					__( 'You can order a maximum of %d total units of this pack per order.', 'breaktopup-api' ),
+					$max
+				),
+				'error'
+			);
+			return false;
+		}
 		return $passed;
 	}
 
@@ -1235,22 +1337,13 @@ class Breaktopup_Product {
 		if ( ! function_exists( 'WC' ) || ! WC()->cart ) {
 			return;
 		}
+		$totals_by_key = array();
+		$max_by_key    = array();
+
 		foreach ( WC()->cart->get_cart() as $cart_item ) {
 			$mapping = $this->get_cart_item_mapping( $cart_item );
 			if ( ! $this->cart_item_is_bt( $cart_item, $mapping ) ) {
 				continue;
-			}
-
-			// Prefer snapshot flags from the cart item when present.
-			foreach ( array(
-				'requires_userid'       => '_bt_requires_userid',
-				'requires_zoneid'       => '_bt_requires_zoneid',
-				'requires_charname'     => '_bt_requires_charname',
-				'requires_player_email' => '_bt_requires_player_email',
-			) as $flag => $cart_key ) {
-				if ( isset( $cart_item[ $cart_key ] ) && '' !== $cart_item[ $cart_key ] ) {
-					$mapping[ $flag ] = $this->is_yes( $cart_item[ $cart_key ] );
-				}
 			}
 
 			$data = array(
@@ -1260,9 +1353,33 @@ class Breaktopup_Product {
 				'player_email' => isset( $cart_item['_bt_player_email'] ) ? $cart_item['_bt_player_email'] : '',
 			);
 
-			$errors = $this->validate_input( $mapping, $data, isset( $cart_item['quantity'] ) ? $cart_item['quantity'] : 0 );
+			$qty    = isset( $cart_item['quantity'] ) ? (int) $cart_item['quantity'] : 0;
+			$errors = $this->validate_input( $mapping, $data, $qty );
 			foreach ( $errors as $error ) {
 				wc_add_notice( $error, 'error' );
+			}
+
+			$group_key = '' !== $mapping['bt_product_id']
+				? 'bt:' . strtoupper( $mapping['bt_product_id'] )
+				: 'wc:' . absint( isset( $cart_item['product_id'] ) ? $cart_item['product_id'] : 0 ) . ':' . absint( isset( $cart_item['variation_id'] ) ? $cart_item['variation_id'] : 0 );
+			if ( ! isset( $totals_by_key[ $group_key ] ) ) {
+				$totals_by_key[ $group_key ] = 0;
+				$max_by_key[ $group_key ]    = max( 1, (int) $mapping['max_quantity'] );
+			}
+			$totals_by_key[ $group_key ] += $qty;
+		}
+
+		foreach ( $totals_by_key as $group_key => $total_qty ) {
+			$max = $max_by_key[ $group_key ];
+			if ( $total_qty > $max ) {
+				wc_add_notice(
+					sprintf(
+						/* translators: %d: maximum quantity */
+						__( 'You can order a maximum of %d total units of a pack per order.', 'breaktopup-api' ),
+						$max
+					),
+					'error'
+				);
 			}
 		}
 	}
@@ -1330,6 +1447,7 @@ class Breaktopup_Product {
 	}
 
 	public function restore_cart_item_from_session( $cart_item, $values, $key ) {
+		unset( $key );
 		if ( ! is_array( $cart_item ) || ! is_array( $values ) ) {
 			return $cart_item;
 		}
@@ -1338,6 +1456,32 @@ class Breaktopup_Product {
 				$cart_item[ $meta_key ] = $values[ $meta_key ];
 			}
 		}
+
+		$mapping = $this->get_cart_item_mapping( $cart_item );
+		if ( ! empty( $mapping['mapped'] ) ) {
+			$cost = (float) $mapping['cost_usd'];
+			$cost = is_finite( $cost ) ? round( max( 0.0, $cost ), 4 ) : 0.0;
+
+			$delivery = isset( $mapping['delivery'] ) ? sanitize_key( (string) $mapping['delivery'] ) : 'userid';
+			if ( ! in_array( $delivery, self::DELIVERY_TYPES, true ) ) {
+				$delivery = 'userid';
+			}
+
+			$label = '' !== $mapping['user_id_label'] ? $mapping['user_id_label'] : __( 'Player ID', 'breaktopup-api' );
+
+			$cart_item['_bt_product_id']            = $mapping['bt_product_id'];
+			$cart_item['_bt_pack_id']               = $mapping['pack_id'];
+			$cart_item['_bt_game_id_snapshot']      = $mapping['game_id'];
+			$cart_item['_bt_cost_usd']              = $cost;
+			$cart_item['_bt_expected_price']        = $cost;
+			$cart_item['_bt_delivery']              = $delivery;
+			$cart_item['_bt_user_id_label']         = $label;
+			$cart_item['_bt_requires_userid']       = $mapping['requires_userid'] ? 'yes' : 'no';
+			$cart_item['_bt_requires_zoneid']       = $mapping['requires_zoneid'] ? 'yes' : 'no';
+			$cart_item['_bt_requires_charname']     = $mapping['requires_charname'] ? 'yes' : 'no';
+			$cart_item['_bt_requires_player_email'] = $mapping['requires_player_email'] ? 'yes' : 'no';
+		}
+
 		return $cart_item;
 	}
 
@@ -1378,9 +1522,9 @@ class Breaktopup_Product {
 				continue;
 			}
 			$item_data[] = array(
-				'key'     => $display_label,
-				'value'   => $value,
-				'display' => $value,
+				'key'     => esc_html( $display_label ),
+				'value'   => esc_html( $value ),
+				'display' => esc_html( $value ),
 			);
 		}
 
@@ -1392,45 +1536,61 @@ class Breaktopup_Product {
 	// ==================================================================
 
 	public function save_order_item_meta( $item, $cart_item_key, $values, $order ) {
+		unset( $cart_item_key );
 		if ( ! is_array( $values ) ) {
 			return;
 		}
-		if ( empty( $values['_bt_cart_key'] ) && empty( $values['_bt_product_id'] ) ) {
+		$mapping = $this->get_cart_item_mapping( $values );
+		if ( empty( $values['_bt_cart_key'] ) && empty( $values['_bt_product_id'] ) && empty( $mapping['mapped'] ) ) {
 			return;
 		}
 
-		$mapping = $this->get_cart_item_mapping( $values );
+		$is_mapped = ! empty( $mapping['mapped'] );
 
-		$game_id = isset( $values['_bt_game_id_snapshot'] ) ? (string) $values['_bt_game_id_snapshot'] : '';
-		if ( '' === $game_id && ! empty( $mapping['game_id'] ) ) {
-			$game_id = (string) $mapping['game_id'];
+		$bt_product_id = $is_mapped
+			? $mapping['bt_product_id']
+			: ( isset( $values['_bt_product_id'] ) ? $this->sanitize_product_id( $values['_bt_product_id'] ) : '' );
+		$pack_id = $is_mapped
+			? $mapping['pack_id']
+			: ( isset( $values['_bt_pack_id'] ) ? (string) $values['_bt_pack_id'] : '' );
+		$game_id = $is_mapped
+			? $mapping['game_id']
+			: ( isset( $values['_bt_game_id_snapshot'] ) ? (string) $values['_bt_game_id_snapshot'] : '' );
+
+		$raw_cost = $is_mapped
+			? (float) $mapping['cost_usd']
+			: (float) ( isset( $values['_bt_cost_usd'] ) ? $values['_bt_cost_usd'] : 0 );
+		$cost_usd = is_finite( $raw_cost ) ? round( max( 0.0, $raw_cost ), 4 ) : 0.0;
+
+		$delivery = $is_mapped
+			? (string) $mapping['delivery']
+			: ( isset( $values['_bt_delivery'] ) && is_scalar( $values['_bt_delivery'] ) ? sanitize_key( (string) $values['_bt_delivery'] ) : 'userid' );
+		if ( ! in_array( $delivery, self::DELIVERY_TYPES, true ) ) {
+			$delivery = 'userid';
 		}
-		$pack_id = isset( $values['_bt_pack_id'] ) ? (string) $values['_bt_pack_id'] : '';
-		if ( '' === $pack_id && ! empty( $mapping['pack_id'] ) ) {
-			$pack_id = (string) $mapping['pack_id'];
-		}
-		$label = isset( $values['_bt_user_id_label'] ) ? trim( (string) $values['_bt_user_id_label'] ) : '';
-		if ( '' === $label ) {
-			$label = __( 'Player ID', 'breaktopup-api' );
-		}
+
+		$label = $is_mapped
+			? ( '' !== $mapping['user_id_label'] ? $mapping['user_id_label'] : __( 'Player ID', 'breaktopup-api' ) )
+			: ( isset( $values['_bt_user_id_label'] ) && '' !== trim( (string) $values['_bt_user_id_label'] ) ? trim( (string) $values['_bt_user_id_label'] ) : __( 'Player ID', 'breaktopup-api' ) );
 
 		$item_meta = array(
 			'_bt_userid'                => isset( $values['_bt_userid'] ) ? $this->clean_text( $values['_bt_userid'], 60 ) : '',
 			'_bt_zoneid'                => isset( $values['_bt_zoneid'] ) ? $this->clean_text( $values['_bt_zoneid'], 60 ) : '',
 			'_bt_charname'              => isset( $values['_bt_charname'] ) ? $this->clean_text( $values['_bt_charname'], 60 ) : '',
 			'_bt_player_email'          => isset( $values['_bt_player_email'] ) && is_scalar( $values['_bt_player_email'] ) ? $this->clean_text( sanitize_email( (string) $values['_bt_player_email'] ), 60 ) : '',
-			'_bt_product_id'            => isset( $values['_bt_product_id'] ) ? $this->sanitize_product_id( $values['_bt_product_id'] ) : '',
+			'_bt_product_id'            => $bt_product_id,
 			'_bt_pack_id'               => $this->clean_text( $pack_id, 100 ),
 			'_bt_game_id_snapshot'      => $this->clean_text( $game_id, 100 ),
-			'_bt_cost_usd'              => round( max( 0.0, (float) ( isset( $values['_bt_cost_usd'] ) ? $values['_bt_cost_usd'] : 0 ) ), 4 ),
-			'_bt_expected_price'        => round( max( 0.0, (float) ( isset( $values['_bt_expected_price'] ) ? $values['_bt_expected_price'] : ( isset( $values['_bt_cost_usd'] ) ? $values['_bt_cost_usd'] : 0 ) ) ), 4 ),
+			'_bt_cost_usd'              => $cost_usd,
+			'_bt_original_cost_usd'     => $cost_usd,
+			'_bt_expected_price'        => $cost_usd,
 			'_bt_product_name'          => isset( $values['_bt_product_name'] ) && is_scalar( $values['_bt_product_name'] ) ? sanitize_text_field( (string) $values['_bt_product_name'] ) : '',
-			'_bt_delivery'              => isset( $values['_bt_delivery'] ) && is_scalar( $values['_bt_delivery'] ) ? sanitize_key( (string) $values['_bt_delivery'] ) : ( isset( $mapping['delivery'] ) ? $mapping['delivery'] : 'userid' ),
+			'_bt_delivery'              => $delivery,
 			'_bt_user_id_label'         => sanitize_text_field( $label ),
-			'_bt_requires_userid'       => $this->is_yes( isset( $values['_bt_requires_userid'] ) ? $values['_bt_requires_userid'] : '' ) ? 'yes' : 'no',
-			'_bt_requires_zoneid'       => $this->is_yes( isset( $values['_bt_requires_zoneid'] ) ? $values['_bt_requires_zoneid'] : '' ) ? 'yes' : 'no',
-			'_bt_requires_charname'     => $this->is_yes( isset( $values['_bt_requires_charname'] ) ? $values['_bt_requires_charname'] : '' ) ? 'yes' : 'no',
-			'_bt_requires_player_email' => $this->is_yes( isset( $values['_bt_requires_player_email'] ) ? $values['_bt_requires_player_email'] : '' ) ? 'yes' : 'no',
+			'_bt_requires_userid'       => ( $is_mapped ? $mapping['requires_userid'] : $this->is_yes( isset( $values['_bt_requires_userid'] ) ? $values['_bt_requires_userid'] : '' ) ) ? 'yes' : 'no',
+			'_bt_requires_zoneid'       => ( $is_mapped ? $mapping['requires_zoneid'] : $this->is_yes( isset( $values['_bt_requires_zoneid'] ) ? $values['_bt_requires_zoneid'] : '' ) ) ? 'yes' : 'no',
+			'_bt_requires_charname'     => ( $is_mapped ? $mapping['requires_charname'] : $this->is_yes( isset( $values['_bt_requires_charname'] ) ? $values['_bt_requires_charname'] : '' ) ) ? 'yes' : 'no',
+			'_bt_requires_player_email' => ( $is_mapped ? $mapping['requires_player_email'] : $this->is_yes( isset( $values['_bt_requires_player_email'] ) ? $values['_bt_requires_player_email'] : '' ) ) ? 'yes' : 'no',
 			'_bt_status'                => 'not_submitted',
 		);
 
@@ -1451,7 +1611,13 @@ class Breaktopup_Product {
 	 * @return array[] Each: ['name','status','reference','codes' => string[]]
 	 */
 	private function get_order_code_groups( $order ) {
-		if ( ! is_object( $order ) || ! method_exists( $order, 'get_items' ) ) {
+		if ( ! ( $order instanceof WC_Order ) ) {
+			return array();
+		}
+		if ( in_array( (string) $order->get_status(), array( 'cancelled', 'failed', 'refunded', 'trash', 'pending', 'on-hold' ), true ) ) {
+			return array();
+		}
+		if ( method_exists( $order, 'is_paid' ) && ! $order->is_paid() ) {
 			return array();
 		}
 
@@ -1565,6 +1731,12 @@ class Breaktopup_Product {
 		if ( $sent_to_admin ) {
 			return;
 		}
+		if ( is_object( $email ) && isset( $email->id ) ) {
+			$allowed_emails = array( 'customer_completed_order', 'customer_processing_order', 'customer_note' );
+			if ( ! in_array( (string) $email->id, $allowed_emails, true ) ) {
+				return;
+			}
+		}
 		if ( ! $this->is_truthy( $this->setting( 'show_codes_in_email', 'yes' ) ) ) {
 			return;
 		}
@@ -1574,19 +1746,22 @@ class Breaktopup_Product {
 		}
 
 		if ( $plain_text ) {
-			echo "\n" . wp_strip_all_tags( __( 'Delivered Codes', 'breaktopup-api' ) ) . "\n\n";
+			$strip_ctrl = static function ( $str ) {
+				return preg_replace( '/[\r\n\t]+/', ' ', wp_strip_all_tags( (string) $str ) );
+			};
+			echo "\n" . $strip_ctrl( __( 'Delivered Codes', 'breaktopup-api' ) ) . "\n\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- plain text email, stripped above.
 			foreach ( $groups as $group ) {
 				$line = '';
 				if ( '' !== $group['name'] ) {
-					$line .= wp_strip_all_tags( $group['name'] ) . ' - ';
+					$line .= $strip_ctrl( $group['name'] ) . ' - ';
 				}
-				$line .= wp_strip_all_tags( $this->status_label( $group['status'] ) );
+				$line .= $strip_ctrl( $this->status_label( $group['status'] ) );
 				if ( '' !== $group['reference'] ) {
-					$line .= ' (' . wp_strip_all_tags( __( 'Reference:', 'breaktopup-api' ) ) . ' ' . wp_strip_all_tags( $group['reference'] ) . ')';
+					$line .= ' (' . $strip_ctrl( __( 'Reference:', 'breaktopup-api' ) ) . ' ' . $strip_ctrl( $group['reference'] ) . ')';
 				}
 				echo $line . "\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- plain text email, stripped above.
 				foreach ( $group['codes'] as $code ) {
-					echo '  ' . wp_strip_all_tags( $code ) . "\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- plain text email, stripped above.
+					echo '  ' . $strip_ctrl( $code ) . "\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- plain text email, stripped above.
 				}
 				echo "\n";
 			}

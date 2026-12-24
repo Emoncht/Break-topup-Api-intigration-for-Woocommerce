@@ -222,6 +222,7 @@ function breaktopup_deactivate() {
 		'breaktopup_poll_order',
 		'breaktopup_apply_order_update',
 		'breaktopup_forward_webhook',
+		'breaktopup_retry_awaiting_balance',
 	);
 
 	foreach ( $hooks as $hook ) {

@@ -36,8 +36,8 @@ class Breaktopup_Settings {
 		'webhook_secret'                 => '',
 		'order_timeout'                  => 200,
 		'auto_complete_paid_orders'      => true,
-		'auto_approve_price_changes'     => true,
-		'auto_approve_max_increase_pct'  => 0.0,
+		'auto_approve_price_changes'     => false,
+		'auto_approve_max_increase_pct'  => 15.0,
 		'auto_retry_awaiting_balance'    => true,
 		'show_codes_to_customer'         => true,
 		'show_codes_in_email'            => true,
@@ -186,19 +186,25 @@ class Breaktopup_Settings {
 	 */
 	public function calculate_sell_price_bdt( $cost_usd, $rate = null, $markup = null, $rounding = null ) {
 		$cost_usd = (float) $cost_usd;
-		if ( $cost_usd <= 0 ) {
+		if ( ! is_finite( $cost_usd ) || $cost_usd <= 0 ) {
 			return 0.0;
 		}
 
 		$rate = ( null === $rate ) ? (float) $this->get( 'usdt_bdt_rate' ) : (float) $rate;
-		if ( $rate <= 0 ) {
+		if ( ! is_finite( $rate ) || $rate <= 0 ) {
 			return 0.0;
 		}
 
 		$markup   = ( null === $markup ) ? (float) $this->get( 'markup_percent' ) : (float) $markup;
+		if ( ! is_finite( $markup ) ) {
+			return 0.0;
+		}
 		$rounding = ( null === $rounding ) ? (string) $this->get( 'price_rounding' ) : (string) $rounding;
 
 		$raw = $cost_usd * $rate * ( 1 + ( $markup / 100 ) );
+		if ( ! is_finite( $raw ) || $raw <= 0 ) {
+			return 0.0;
+		}
 
 		switch ( $rounding ) {
 			case 'none':
@@ -213,7 +219,11 @@ class Breaktopup_Settings {
 				break;
 		}
 
-		return round( (float) $price, 2 );
+		if ( ! is_finite( $price ) ) {
+			return 0.0;
+		}
+
+		return max( 0.0, round( (float) $price, 2 ) );
 	}
 
 	/**
@@ -266,6 +276,7 @@ class Breaktopup_Settings {
 			array(
 				'ajaxUrl'    => admin_url( 'admin-ajax.php' ),
 				'nonce'      => wp_create_nonce( 'breaktopup_admin_nonce' ),
+				'buyNonce'   => current_user_can( 'manage_options' ) ? wp_create_nonce( 'breaktopup_namecheck_buy_nonce' ) : '',
 				'adminUrl'   => admin_url(),
 				'webhookUrl' => rest_url( 'breaktopup/v1/webhook' ),
 			)
@@ -301,10 +312,14 @@ class Breaktopup_Settings {
 		$old_rounding = (string) $this->get( 'price_rounding' );
 		$old_auto     = (bool) $this->get( 'auto_update_prices' );
 		$old_interval = (string) $this->get( 'sync_interval' );
+		$old_max_inc  = (float) $this->get( 'auto_approve_max_increase_pct' );
+		$is_admin     = current_user_can( 'manage_options' );
+		$errors       = array();
 
 		// Secrets: blank input keeps the stored value; explicit clear removes it.
+		// Strip control characters only so secrets containing %, <, etc. are preserved.
 		$api_key = (string) $this->get( 'api_key' );
-		$new_key = isset( $_POST['api_key'] ) ? sanitize_text_field( trim( wp_unslash( $_POST['api_key'] ) ) ) : '';
+		$new_key = $this->sanitize_secret( $this->post_raw( 'api_key' ) );
 		if ( ! empty( $_POST['clear_api_key'] ) ) {
 			$api_key = '';
 		} elseif ( '' !== $new_key ) {
@@ -312,84 +327,155 @@ class Breaktopup_Settings {
 		}
 
 		$webhook_secret = (string) $this->get( 'webhook_secret' );
-		$new_webhook    = isset( $_POST['webhook_secret'] ) ? sanitize_text_field( trim( wp_unslash( $_POST['webhook_secret'] ) ) ) : '';
+		$new_webhook    = $this->sanitize_secret( $this->post_raw( 'webhook_secret' ) );
 		if ( ! empty( $_POST['clear_webhook_secret'] ) ) {
 			$webhook_secret = '';
 		} elseif ( '' !== $new_webhook ) {
 			$webhook_secret = $new_webhook;
 		}
 
-		$router_secret = (string) $this->get( 'router_secret' );
-		$new_router    = isset( $_POST['router_secret'] ) ? sanitize_text_field( trim( wp_unslash( $_POST['router_secret'] ) ) ) : '';
-		if ( ! empty( $_POST['clear_router_secret'] ) ) {
-			$router_secret = '';
-		} elseif ( '' !== $new_router ) {
-			$router_secret = $new_router;
+		// Pricing fields (strict numeric/finite/range validation).
+		$rate     = $old_rate;
+		$rate_raw = trim( $this->post_raw( 'usdt_bdt_rate' ) );
+		if ( '' !== $rate_raw ) {
+			if ( ! is_numeric( $rate_raw ) ) {
+				$errors[] = 'USDT → BDT Rate must be a valid number.';
+			} else {
+				$rate_val = (float) $rate_raw;
+				if ( ! is_finite( $rate_val ) || ( 0.0 !== $rate_val && ( $rate_val < 1.0 || $rate_val > 10000.0 ) ) ) {
+					$errors[] = 'USDT → BDT Rate must be 0 (disabled) or between 1 and 10000.';
+				} else {
+					$rate = $rate_val;
+				}
+			}
 		}
 
-		// API base.
-		$api_base_raw = isset( $_POST['api_base'] ) ? trim( wp_unslash( $_POST['api_base'] ) ) : '';
-		$api_base     = esc_url_raw( $api_base_raw, array( 'http', 'https' ) );
+		$markup     = $old_markup;
+		$markup_raw = trim( $this->post_raw( 'markup_percent' ) );
+		if ( '' !== $markup_raw ) {
+			if ( ! is_numeric( $markup_raw ) ) {
+				$errors[] = 'Markup Percent must be a valid number.';
+			} else {
+				$markup_val = (float) $markup_raw;
+				if ( ! is_finite( $markup_val ) || $markup_val < 0.0 || $markup_val > 1000.0 ) {
+					$errors[] = 'Markup Percent must be between 0 and 1000.';
+				} else {
+					$markup = $markup_val;
+				}
+			}
+		}
 
-		// Pricing fields.
-		$rate = isset( $_POST['usdt_bdt_rate'] ) ? max( 0, (float) wp_unslash( $_POST['usdt_bdt_rate'] ) ) : 0.0;
-		$markup = isset( $_POST['markup_percent'] ) ? (float) wp_unslash( $_POST['markup_percent'] ) : 0.0;
-
-		$rounding_post = isset( $_POST['price_rounding'] ) ? sanitize_key( wp_unslash( $_POST['price_rounding'] ) ) : '';
+		$rounding_post = sanitize_key( $this->post_raw( 'price_rounding' ) );
 		$rounding      = in_array( $rounding_post, self::ROUNDING_MODES, true ) ? $rounding_post : $old_rounding;
 		if ( ! in_array( $rounding, self::ROUNDING_MODES, true ) ) {
 			$rounding = 'whole';
 		}
 
-		$interval_post = isset( $_POST['sync_interval'] ) ? sanitize_key( wp_unslash( $_POST['sync_interval'] ) ) : '';
+		$interval_post = sanitize_key( $this->post_raw( 'sync_interval' ) );
 		$interval      = in_array( $interval_post, self::SYNC_INTERVALS, true ) ? $interval_post : $old_interval;
 		if ( ! in_array( $interval, self::SYNC_INTERVALS, true ) ) {
 			$interval = '30m';
 		}
 
 		// Numeric order/guard fields.
-		$timeout_raw = isset( $_POST['order_timeout'] ) ? trim( (string) wp_unslash( $_POST['order_timeout'] ) ) : '';
-		$timeout     = ( '' === $timeout_raw ) ? 200 : max( 190, absint( $timeout_raw ) );
-		$cache_ttl   = isset( $_POST['balance_cache_ttl'] ) ? max( 0, absint( $_POST['balance_cache_ttl'] ) ) : 0;
-		$max_inc_pct = isset( $_POST['auto_approve_max_increase_pct'] ) ? max( 0.0, (float) wp_unslash( $_POST['auto_approve_max_increase_pct'] ) ) : 0.0;
-		$import_stat = isset( $_POST['default_import_status'] ) ? sanitize_key( wp_unslash( $_POST['default_import_status'] ) ) : 'publish';
+		$timeout_raw = trim( $this->post_raw( 'order_timeout' ) );
+		$timeout     = ( '' === $timeout_raw ) ? 200 : min( 300, max( 190, absint( $timeout_raw ) ) );
+		$cache_raw   = trim( $this->post_raw( 'balance_cache_ttl' ) );
+		$cache_ttl   = ( '' === $cache_raw ) ? 0 : min( 3600, max( 0, absint( $cache_raw ) ) );
+
+		$max_inc_pct = $old_max_inc > 0 ? $old_max_inc : 15.0;
+		$max_inc_raw = trim( $this->post_raw( 'auto_approve_max_increase_pct' ) );
+		if ( '' !== $max_inc_raw ) {
+			if ( ! is_numeric( $max_inc_raw ) ) {
+				$errors[] = 'Max auto-approve cost spike (%) must be a valid number.';
+			} else {
+				$max_inc_val = (float) $max_inc_raw;
+				if ( ! is_finite( $max_inc_val ) || $max_inc_val < 1.0 || $max_inc_val > 500.0 ) {
+					$errors[] = 'Max auto-approve cost spike (%) must be between 1 and 500.';
+				} else {
+					$max_inc_pct = $max_inc_val;
+				}
+			}
+		}
+
+		$import_stat = sanitize_key( $this->post_raw( 'default_import_status' ) );
 		if ( ! in_array( $import_stat, array( 'publish', 'draft' ), true ) ) {
 			$import_stat = 'publish';
 		}
 
-		// Forwarding URLs: one absolute HTTP(S) URL per line.
-		$forwarding_raw  = isset( $_POST['forwarding_urls'] ) ? (string) wp_unslash( $_POST['forwarding_urls'] ) : '';
-		$forwarding_urls = array();
-		foreach ( preg_split( '/\r\n|\r|\n/', $forwarding_raw ) as $line ) {
-			$line = trim( $line );
-			if ( '' === $line ) {
-				continue;
-			}
-			$clean = esc_url_raw( $line, array( 'http', 'https' ) );
-			if ( '' !== $clean ) {
-				$forwarding_urls[] = $clean;
-			}
-		}
-		$forwarding_urls = implode( "\n", array_values( array_unique( $forwarding_urls ) ) );
-
 		$values = array(
-			'api_key'        => $api_key,
-			'webhook_secret' => $webhook_secret,
-			'router_secret'  => $router_secret,
-			'api_base'       => $api_base,
-			'usdt_bdt_rate'  => $rate,
-			'markup_percent' => $markup,
-			'price_rounding' => $rounding,
-			'sync_interval'  => $interval,
-			'order_timeout'  => $timeout,
-			'balance_cache_ttl' => $cache_ttl,
+			'api_key'                       => $api_key,
+			'webhook_secret'                => $webhook_secret,
+			'usdt_bdt_rate'                 => $rate,
+			'markup_percent'                => $markup,
+			'price_rounding'                => $rounding,
+			'sync_interval'                 => $interval,
+			'order_timeout'                 => $timeout,
+			'balance_cache_ttl'             => $cache_ttl,
 			'auto_approve_max_increase_pct' => $max_inc_pct,
-			'default_import_status' => $import_stat,
-			'forwarding_urls' => $forwarding_urls,
+			'default_import_status'         => $import_stat,
 		);
 
+		// Admin-only settings: api_base, router_secret, forwarding_urls, enable_callback_router.
+		if ( $is_admin ) {
+			$router_secret = (string) $this->get( 'router_secret' );
+			$new_router    = $this->sanitize_secret( $this->post_raw( 'router_secret' ) );
+			if ( ! empty( $_POST['clear_router_secret'] ) ) {
+				$router_secret = '';
+			} elseif ( '' !== $new_router ) {
+				$router_secret = $new_router;
+			}
+			$values['router_secret'] = $router_secret;
+
+			$api_base_raw = trim( $this->post_raw( 'api_base' ) );
+			if ( '' === $api_base_raw ) {
+				$values['api_base'] = '';
+			} else {
+				$validated_base = $this->validate_api_base( $api_base_raw );
+				if ( false === $validated_base ) {
+					$errors[] = 'API Base URL must be an HTTPS URL on an allowed host without embedded credentials.';
+				} else {
+					$values['api_base'] = $validated_base;
+				}
+			}
+
+			$forwarding_raw  = $this->post_raw( 'forwarding_urls' );
+			$forwarding_urls = array();
+			$dropped_fwd     = 0;
+			foreach ( preg_split( '/\r\n|\r|\n/', $forwarding_raw ) as $line ) {
+				$line = trim( $line );
+				if ( '' === $line ) {
+					continue;
+				}
+				if ( strlen( $line ) > 512 ) {
+					$dropped_fwd++;
+					continue;
+				}
+				$clean  = esc_url_raw( $line, array( 'https' ) );
+				$parsed = ( '' !== $clean ) ? wp_parse_url( $clean ) : false;
+				if ( '' === $clean || ! is_array( $parsed ) || empty( $parsed['scheme'] ) || 'https' !== strtolower( $parsed['scheme'] ) || empty( $parsed['host'] ) || isset( $parsed['user'] ) || isset( $parsed['pass'] ) ) {
+					$dropped_fwd++;
+					continue;
+				}
+				if ( count( $forwarding_urls ) >= 5 ) {
+					$dropped_fwd++;
+					continue;
+				}
+				$forwarding_urls[] = $clean;
+			}
+			if ( $dropped_fwd > 0 ) {
+				$errors[] = 'Some forwarding URLs were ignored (HTTPS only, max 5 URLs, max 512 chars each).';
+			}
+			$values['forwarding_urls'] = implode( "\n", array_values( array_unique( $forwarding_urls ) ) );
+		}
+
+		$no_autoload_keys = array( 'api_key', 'webhook_secret', 'router_secret', 'forwarding_urls' );
 		foreach ( $values as $key => $value ) {
-			update_option( 'breaktopup_' . $key, $value );
+			if ( in_array( $key, $no_autoload_keys, true ) ) {
+				update_option( 'breaktopup_' . $key, $value, false );
+			} else {
+				update_option( 'breaktopup_' . $key, $value );
+			}
 		}
 
 		$bool_keys = array(
@@ -404,10 +490,12 @@ class Breaktopup_Settings {
 			'enable_balance_guard',
 			'enable_player_check',
 			'enable_namecheck_tools',
-			'enable_callback_router',
 			'enable_logging',
 			'delete_order_meta_on_uninstall',
 		);
+		if ( $is_admin ) {
+			$bool_keys[] = 'enable_callback_router';
+		}
 		foreach ( $bool_keys as $bool_key ) {
 			update_option( 'breaktopup_' . $bool_key, ! empty( $_POST[ $bool_key ] ) ? '1' : '0' );
 		}
@@ -421,8 +509,8 @@ class Breaktopup_Settings {
 		$schedule_changed = ( $new_auto !== $old_auto ) || ( $interval !== $old_interval );
 
 		$notice = array(
-			'type'    => 'success',
-			'message' => 'Settings saved.',
+			'type'    => empty( $errors ) ? 'success' : 'error',
+			'message' => empty( $errors ) ? 'Settings saved.' : ( 'Settings saved with validation errors: ' . implode( ' ', $errors ) ),
 		);
 
 		if ( $pricing_changed ) {
@@ -475,7 +563,7 @@ class Breaktopup_Settings {
 
 		set_transient( $this->notice_key(), $notice, 120 );
 
-		$tab_post = isset( $_POST['tab'] ) ? sanitize_key( wp_unslash( $_POST['tab'] ) ) : 'connection';
+		$tab_post = sanitize_key( $this->post_raw( 'tab' ) );
 		$tab      = in_array( $tab_post, self::TABS, true ) ? $tab_post : 'connection';
 
 		wp_safe_redirect(
@@ -671,8 +759,9 @@ class Breaktopup_Settings {
 				<tr>
 					<th scope="row"><label for="breaktopup-api-base">API Base URL</label></th>
 					<td>
-						<input type="url" id="breaktopup-api-base" name="api_base" class="regular-text code" value="<?php echo esc_attr( $api_base ); ?>" placeholder="https://breaktopup.com/api/v1" />
-						<p class="description">Optional. Leave blank to use the official base <code>https://breaktopup.com/api/v1</code>.</p>
+						<?php $can_manage_options = current_user_can( 'manage_options' ); ?>
+						<input type="url" id="breaktopup-api-base" name="api_base" class="regular-text code" value="<?php echo esc_attr( $api_base ); ?>" placeholder="https://breaktopup.com/api/v1" <?php disabled( ! $can_manage_options ); ?> />
+						<p class="description">Optional. Leave blank to use the official base <code>https://breaktopup.com/api/v1</code>.<?php echo $can_manage_options ? '' : ' <em>Restricted to site administrators (<code>manage_options</code>).</em>'; ?></p>
 					</td>
 				</tr>
 			</table>
@@ -707,8 +796,9 @@ class Breaktopup_Settings {
 		$webhook_url       = rest_url( 'breaktopup/v1/webhook' );
 		$webhook_secret    = '' !== (string) $this->get( 'webhook_secret' );
 		$router_secret_set = '' !== (string) $this->get( 'router_secret' );
-		$timeout           = max( 190, (int) $this->get( 'order_timeout' ) );
+		$timeout           = min( 300, max( 190, (int) $this->get( 'order_timeout' ) ) );
 		$forwarding_urls   = (string) $this->get( 'forwarding_urls' );
+		$can_manage_options = current_user_can( 'manage_options' );
 		echo $this->panel_open( 'orders', $active_tab ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 		?>
 		<div class="breaktopup-card">
@@ -740,8 +830,8 @@ class Breaktopup_Settings {
 				<tr>
 					<th scope="row"><label for="breaktopup-order-timeout">Order Timeout (seconds)</label></th>
 					<td>
-						<input type="number" id="breaktopup-order-timeout" name="order_timeout" class="small-text" min="190" step="1" value="<?php echo esc_attr( (string) $timeout ); ?>" />
-						<p class="description">Timeout for <code>POST /order</code>. Minimum <code>190</code> seconds; default <code>200</code>. The API can take up to 3 minutes to answer.</p>
+						<input type="number" id="breaktopup-order-timeout" name="order_timeout" class="small-text" min="190" max="300" step="1" value="<?php echo esc_attr( (string) $timeout ); ?>" />
+						<p class="description">Timeout for <code>POST /order</code> (<code>190</code>–<code>300</code> seconds; default <code>200</code>). The API can take up to 3 minutes to answer.</p>
 					</td>
 				</tr>
 				<tr>
@@ -759,8 +849,8 @@ class Breaktopup_Settings {
 						<p class="description">Updates <code>_bt_cost_usd</code>, recomputes the WooCommerce BDT price, and immediately retries with the same <code>orderid</code> (capped at 2 auto-reprice attempts per item).</p>
 						<div class="breaktopup-inline-field" style="margin:6px 0 8px;">
 							<label for="breaktopup-auto-approve-max-increase">Max auto-approve cost spike (%)</label>
-							<input type="number" id="breaktopup-auto-approve-max-increase" name="auto_approve_max_increase_pct" class="small-text" min="0" step="0.1" value="<?php echo esc_attr( $this->number_value( (float) $this->get( 'auto_approve_max_increase_pct' ) ) ); ?>" />
-							<span class="description"><code>0</code> = auto-approve any price adjustment; set e.g. <code>25</code> to pause only on spikes above 25%.</span>
+							<input type="number" id="breaktopup-auto-approve-max-increase" name="auto_approve_max_increase_pct" class="small-text" min="1" max="500" step="0.1" value="<?php echo esc_attr( $this->number_value( (float) $this->get( 'auto_approve_max_increase_pct' ) ) ); ?>" />
+							<span class="description">Allowed cost spike percentage (<code>1</code>–<code>500</code>; default <code>15</code>) when zero-review mode is enabled.</span>
 						</div>
 						<label class="breaktopup-inline-check">
 							<input type="checkbox" id="breaktopup-auto-retry-awaiting-balance" name="auto_retry_awaiting_balance" value="1" <?php checked( (bool) $this->get( 'auto_retry_awaiting_balance' ) ); ?> />
@@ -790,8 +880,8 @@ class Breaktopup_Settings {
 				<tr>
 					<th scope="row"><label for="breaktopup-balance-cache-ttl">Balance Cache TTL</label></th>
 					<td>
-						<input type="number" id="breaktopup-balance-cache-ttl" name="balance_cache_ttl" class="small-text" min="0" step="1" value="<?php echo esc_attr( (string) max( 0, (int) $this->get( 'balance_cache_ttl' ) ) ); ?>" />
-						<p class="description">Seconds to cache the wallet balance. Set to <code>0</code> to disable caching. Retries always fetch a fresh balance when the guard runs.</p>
+						<input type="number" id="breaktopup-balance-cache-ttl" name="balance_cache_ttl" class="small-text" min="0" max="3600" step="1" value="<?php echo esc_attr( (string) min( 3600, max( 0, (int) $this->get( 'balance_cache_ttl' ) ) ) ); ?>" />
+						<p class="description">Seconds to cache the wallet balance (<code>0</code>–<code>3600</code>). Set to <code>0</code> to disable caching. Retries always fetch a fresh balance when the guard runs.</p>
 					</td>
 				</tr>
 			</table>
@@ -799,13 +889,13 @@ class Breaktopup_Settings {
 
 		<div class="breaktopup-card">
 			<h2>Callback Router (Optional)</h2>
-			<p class="description">If several sites share one BreakTopup account, the site whose webhook URL is configured in BreakTopup can forward unrecognized callbacks to other sites. Router secret is shared between forwarding and receiving sites.</p>
+			<p class="description">If several sites share one BreakTopup account, the site whose webhook URL is configured in BreakTopup can forward unrecognized callbacks to other sites. Router secret is shared between forwarding and receiving sites.<?php echo $can_manage_options ? '' : ' <em>Restricted to site administrators (<code>manage_options</code>).</em>'; ?></p>
 			<table class="form-table" role="presentation">
 				<tr>
 					<th scope="row">Routing</th>
 					<td>
 						<label class="breaktopup-inline-check">
-							<input type="checkbox" id="breaktopup-enable-callback-router" name="enable_callback_router" value="1" <?php checked( (bool) $this->get( 'enable_callback_router' ) ); ?> />
+							<input type="checkbox" id="breaktopup-enable-callback-router" name="enable_callback_router" value="1" <?php checked( (bool) $this->get( 'enable_callback_router' ) ); ?> <?php disabled( ! $can_manage_options ); ?> />
 							Enable callback forwarding for orders not found locally
 						</label>
 					</td>
@@ -813,19 +903,19 @@ class Breaktopup_Settings {
 				<tr>
 					<th scope="row"><label for="breaktopup-forwarding-urls">Forwarding URLs</label></th>
 					<td>
-						<textarea id="breaktopup-forwarding-urls" name="forwarding_urls" rows="4" cols="60" class="large-text code" placeholder="https://other-site.example/wp-json/breaktopup/v1/webhook/receive"><?php echo esc_textarea( $forwarding_urls ); ?></textarea>
-						<p class="description">One HTTP(S) URL per line. These should be the webhook/receive endpoints of your other sites. Invalid lines are discarded on save.</p>
+						<textarea id="breaktopup-forwarding-urls" name="forwarding_urls" rows="4" cols="60" class="large-text code" placeholder="https://other-site.example/wp-json/breaktopup/v1/webhook/receive" <?php disabled( ! $can_manage_options ); ?>><?php echo $can_manage_options ? esc_textarea( $forwarding_urls ) : ''; ?></textarea>
+						<p class="description">One HTTPS URL per line (max 5 URLs, max 512 chars each).<?php echo $can_manage_options ? ' These should be the webhook/receive endpoints of your other sites. Invalid lines are discarded on save.' : ' Hidden for non-administrators.'; ?></p>
 					</td>
 				</tr>
 				<tr>
 					<th scope="row"><label for="breaktopup-router-secret">Router Secret</label></th>
 					<td>
 						<input type="password" id="breaktopup-router-secret" name="router_secret" class="regular-text" value="" autocomplete="new-password" spellcheck="false"
-							placeholder="<?php echo esc_attr( $router_secret_set ? 'Saved — leave blank to keep existing secret' : 'Shared router secret (optional)' ); ?>" />
+							placeholder="<?php echo esc_attr( $router_secret_set ? 'Saved — leave blank to keep existing secret' : 'Shared router secret (optional)' ); ?>" <?php disabled( ! $can_manage_options ); ?> />
 						<?php echo $this->badge( $router_secret_set ? 'Saved' : 'Not set', $router_secret_set ? 'success' : 'unknown' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 						<p class="description">Must be identical on the router site and all receiving sites. Leave blank to keep the saved secret.</p>
 						<label class="breaktopup-inline-check">
-							<input type="checkbox" id="breaktopup-clear-router-secret" name="clear_router_secret" value="1" />
+							<input type="checkbox" id="breaktopup-clear-router-secret" name="clear_router_secret" value="1" <?php disabled( ! $can_manage_options ); ?> />
 							Clear saved router secret
 						</label>
 					</td>
@@ -884,7 +974,7 @@ class Breaktopup_Settings {
 				<tr>
 					<th scope="row"><label for="breaktopup-usdt-bdt-rate">USDT → BDT Rate</label></th>
 					<td>
-						<input type="number" id="breaktopup-usdt-bdt-rate" name="usdt_bdt_rate" class="small-text" min="0" step="0.0001" value="<?php echo esc_attr( $this->number_value( $rate ) ); ?>" />
+						<input type="number" id="breaktopup-usdt-bdt-rate" name="usdt_bdt_rate" class="small-text" min="0" max="10000" step="0.0001" value="<?php echo esc_attr( $this->number_value( $rate ) ); ?>" />
 						<span class="breaktopup-unit">BDT per 1 USDT/USD</span>
 						<?php if ( $rate <= 0 ) : ?>
 							<?php echo $this->badge( 'Rate required for pricing', 'awaiting' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
@@ -897,7 +987,7 @@ class Breaktopup_Settings {
 				<tr>
 					<th scope="row"><label for="breaktopup-markup-percent">Markup Percent</label></th>
 					<td>
-						<input type="number" id="breaktopup-markup-percent" name="markup_percent" class="small-text" step="0.01" value="<?php echo esc_attr( $this->number_value( $markup ) ); ?>" />
+						<input type="number" id="breaktopup-markup-percent" name="markup_percent" class="small-text" min="0" max="1000" step="0.01" value="<?php echo esc_attr( $this->number_value( $markup ) ); ?>" />
 						<span class="breaktopup-unit">%</span>
 						<p class="description">Optional profit margin added on top of the exchange-rate conversion. Default <code>0</code>. For example, markup <code>10</code> multiplies by <code>1.10</code>.</p>
 					</td>
@@ -1280,7 +1370,12 @@ class Breaktopup_Settings {
 					<tr>
 						<th scope="row">Log directory</th>
 						<td>
-							<code class="breaktopup-code breaktopup-log-path"><?php echo esc_html( '' !== $log_dir ? $log_dir : 'Unavailable' ); ?></code>
+							<?php
+							$log_dir_display = '' !== $log_dir
+								? ( current_user_can( 'manage_options' ) ? $log_dir : 'uploads/breaktopup-logs' )
+								: 'Unavailable';
+							?>
+							<code class="breaktopup-code breaktopup-log-path"><?php echo esc_html( $log_dir_display ); ?></code>
 							<?php echo $this->badge( $log_dir_exists ? 'Exists' : 'Missing', $log_dir_exists ? 'success' : 'failed' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 						</td>
 					</tr>
@@ -1397,16 +1492,103 @@ class Breaktopup_Settings {
 	}
 
 	/**
+	 * Read a raw scalar string from POST (returns '' when missing or non-scalar).
+	 *
+	 * @param string $key POST key.
+	 * @return string
+	 */
+	private function post_raw( $key ) {
+		if ( ! isset( $_POST[ $key ] ) || ! is_scalar( $_POST[ $key ] ) ) {
+			return '';
+		}
+		return (string) wp_unslash( $_POST[ $key ] );
+	}
+
+	/**
+	 * Strip ASCII control characters from a secret without altering %, <, or symbols.
+	 *
+	 * @param string $raw Raw secret input.
+	 * @return string
+	 */
+	private function sanitize_secret( $raw ) {
+		$clean = preg_replace( '/[\x00-\x1F\x7F]/', '', trim( (string) $raw ) );
+		return is_string( $clean ) ? $clean : '';
+	}
+
+	/**
+	 * Validate an API base URL (HTTPS only, no userinfo, allowed host).
+	 *
+	 * @param string $raw Raw URL.
+	 * @return string|false Normalized URL or false when invalid.
+	 */
+	private function validate_api_base( $raw ) {
+		$clean  = esc_url_raw( trim( (string) $raw ), array( 'https' ) );
+		$parsed = ( '' !== $clean ) ? wp_parse_url( $clean ) : false;
+		if ( '' === $clean || ! is_array( $parsed ) || empty( $parsed['scheme'] ) || 'https' !== strtolower( $parsed['scheme'] ) ) {
+			return false;
+		}
+		if ( empty( $parsed['host'] ) || isset( $parsed['user'] ) || isset( $parsed['pass'] ) ) {
+			return false;
+		}
+		$host          = strtolower( (string) $parsed['host'] );
+		$allowed_hosts = apply_filters( 'breaktopup_allowed_api_hosts', array( 'breaktopup.com' ) );
+		$allowed_hosts = is_array( $allowed_hosts ) ? $allowed_hosts : array( 'breaktopup.com' );
+		$host_ok       = false;
+		foreach ( $allowed_hosts as $allowed ) {
+			$allowed = strtolower( trim( (string) $allowed ) );
+			if ( '' === $allowed ) {
+				continue;
+			}
+			if ( $host === $allowed || substr( $host, -strlen( '.' . $allowed ) ) === '.' . $allowed ) {
+				$host_ok = true;
+				break;
+			}
+		}
+		if ( ! $host_ok ) {
+			return false;
+		}
+		return untrailingslashit( $clean );
+	}
+
+	/**
+	 * Sanitize an array of pack IDs with scalar check and entry cap.
+	 *
+	 * @param mixed $raw Raw POST value.
+	 * @param int   $max Maximum entries.
+	 * @return string[]
+	 */
+	private function sanitize_pack_ids( $raw, $max = 250 ) {
+		if ( ! is_array( $raw ) ) {
+			return array();
+		}
+		$out = array();
+		foreach ( $raw as $item ) {
+			if ( ! is_scalar( $item ) ) {
+				continue;
+			}
+			$id = sanitize_text_field( trim( (string) wp_unslash( $item ) ) );
+			if ( '' !== $id ) {
+				$out[] = $id;
+			}
+			if ( count( $out ) >= $max ) {
+				break;
+			}
+		}
+		return array_values( array_unique( $out ) );
+	}
+
+	/**
 	 * Read a sanitized text field from POST.
 	 *
 	 * @param string $key POST key.
 	 * @return string
 	 */
 	private function post_text( $key ) {
-		if ( ! isset( $_POST[ $key ] ) || is_array( $_POST[ $key ] ) ) {
+		$raw = $this->post_raw( $key );
+		if ( '' === $raw ) {
 			return '';
 		}
-		return sanitize_text_field( trim( (string) wp_unslash( $_POST[ $key ] ) ) );
+		return sanitize_text_field( trim( $raw ) );
 	}
 
 	/**
@@ -1417,13 +1599,21 @@ class Breaktopup_Settings {
 	 */
 	private function api_error_payload( $result ) {
 		$result  = is_array( $result ) ? $result : array();
-		$message = ( isset( $result['message'] ) && '' !== (string) $result['message'] )
-			? (string) $result['message']
-			: 'BreakTopup API request failed.';
+		$status  = isset( $result['status'] ) ? (int) $result['status'] : 0;
+		$code    = ( isset( $result['code'] ) && is_scalar( $result['code'] ) ) ? sanitize_text_field( (string) $result['code'] ) : null;
+		$raw_msg = ( isset( $result['message'] ) && is_scalar( $result['message'] ) ) ? (string) $result['message'] : '';
+		$clean   = trim( (string) preg_replace( '/[\x00-\x1F\x7F]+/', ' ', wp_strip_all_tags( $raw_msg ) ) );
+
+		if ( '' === $clean || ( 0 === $status && ( false !== stripos( $clean, 'cURL error' ) || false !== stripos( $clean, 'http_request_failed' ) || preg_match( '/(?:\/[A-Za-z0-9._-]+){2,}|[A-Za-z]:\\\\/', $clean ) ) ) ) {
+			$message = 'BreakTopup API request failed.';
+		} else {
+			$message = substr( $clean, 0, 250 );
+		}
+
 		return array(
 			'message'     => $message,
-			'code'        => isset( $result['code'] ) ? $result['code'] : null,
-			'status'      => isset( $result['status'] ) ? (int) $result['status'] : 0,
+			'code'        => $code,
+			'status'      => $status,
 			'retry_after' => isset( $result['retry_after'] ) ? $result['retry_after'] : null,
 		);
 	}
@@ -1518,8 +1708,10 @@ class Breaktopup_Settings {
 		$ip_response = wp_remote_get(
 			'https://api.ipify.org?format=json',
 			array(
-				'timeout'   => 5,
-				'sslverify' => true,
+				'timeout'             => 5,
+				'sslverify'           => true,
+				'redirection'         => 0,
+				'limit_response_size' => 1024,
 			)
 		);
 		if ( ! is_wp_error( $ip_response ) ) {
@@ -1667,19 +1859,19 @@ class Breaktopup_Settings {
 
 		$options = array();
 		if ( isset( $_POST['pack_ids'] ) && is_array( $_POST['pack_ids'] ) ) {
-			$options['pack_ids'] = array_map( 'sanitize_text_field', wp_unslash( $_POST['pack_ids'] ) );
+			$options['pack_ids'] = $this->sanitize_pack_ids( $_POST['pack_ids'], 250 );
 		}
-		if ( isset( $_POST['status'] ) ) {
-			$options['status'] = sanitize_key( wp_unslash( $_POST['status'] ) );
+		if ( '' !== $this->post_raw( 'status' ) ) {
+			$options['status'] = sanitize_key( $this->post_raw( 'status' ) );
 		}
-		if ( isset( $_POST['title'] ) ) {
-			$options['title'] = sanitize_text_field( wp_unslash( $_POST['title'] ) );
+		if ( '' !== $this->post_raw( 'title' ) ) {
+			$options['title'] = $this->post_text( 'title' );
 		}
-		if ( isset( $_POST['attribute_name'] ) ) {
-			$options['attribute_name'] = sanitize_text_field( wp_unslash( $_POST['attribute_name'] ) );
+		if ( '' !== $this->post_raw( 'attribute_name' ) ) {
+			$options['attribute_name'] = $this->post_text( 'attribute_name' );
 		}
-		if ( isset( $_POST['category_id'] ) ) {
-			$options['category_id'] = absint( wp_unslash( $_POST['category_id'] ) );
+		if ( '' !== $this->post_raw( 'category_id' ) ) {
+			$options['category_id'] = absint( $this->post_raw( 'category_id' ) );
 		}
 		if ( ! empty( $_POST['sideload_image'] ) ) {
 			$options['sideload_image'] = true;
@@ -1705,14 +1897,14 @@ class Breaktopup_Settings {
 		}
 
 		$options = array();
-		if ( isset( $_POST['status'] ) ) {
-			$options['status'] = sanitize_key( wp_unslash( $_POST['status'] ) );
+		if ( '' !== $this->post_raw( 'status' ) ) {
+			$options['status'] = sanitize_key( $this->post_raw( 'status' ) );
 		}
-		if ( isset( $_POST['title'] ) ) {
-			$options['title'] = sanitize_text_field( wp_unslash( $_POST['title'] ) );
+		if ( '' !== $this->post_raw( 'title' ) ) {
+			$options['title'] = $this->post_text( 'title' );
 		}
-		if ( isset( $_POST['category_id'] ) ) {
-			$options['category_id'] = absint( wp_unslash( $_POST['category_id'] ) );
+		if ( '' !== $this->post_raw( 'category_id' ) ) {
+			$options['category_id'] = absint( $this->post_raw( 'category_id' ) );
 		}
 		if ( ! empty( $_POST['sideload_image'] ) ) {
 			$options['sideload_image'] = true;
@@ -1731,7 +1923,7 @@ class Breaktopup_Settings {
 		}
 
 		$term        = $this->post_text( 'term' );
-		$type_filter = isset( $_POST['type'] ) ? sanitize_key( wp_unslash( $_POST['type'] ) ) : '';
+		$type_filter = sanitize_key( $this->post_raw( 'type' ) );
 		$types       = in_array( $type_filter, array( 'simple', 'variable' ), true ) ? array( $type_filter ) : array( 'simple', 'variable' );
 
 		$args = array(
@@ -1796,13 +1988,19 @@ class Breaktopup_Settings {
 	 */
 	public function ajax_get_wc_variations() {
 		$this->ajax_verify();
+		if ( ! current_user_can( 'edit_products' ) ) {
+			wp_send_json_error( array( 'message' => 'You do not have permission to inspect WooCommerce products.' ), 403 );
+		}
 		if ( ! function_exists( 'wc_get_product' ) ) {
 			wp_send_json_error( array( 'message' => 'WooCommerce is not active.' ), 500 );
 		}
 
-		$wc_product_id = isset( $_POST['wc_product_id'] ) ? absint( wp_unslash( $_POST['wc_product_id'] ) ) : 0;
+		$wc_product_id = absint( $this->post_raw( 'wc_product_id' ) );
 		if ( $wc_product_id <= 0 ) {
 			wp_send_json_error( array( 'message' => 'WooCommerce product ID is required.' ), 400 );
+		}
+		if ( ! current_user_can( 'edit_post', $wc_product_id ) ) {
+			wp_send_json_error( array( 'message' => 'You do not have permission to edit this product.' ), 403 );
 		}
 
 		$parent = wc_get_product( $wc_product_id );
@@ -1843,11 +2041,17 @@ class Breaktopup_Settings {
 	 */
 	public function ajax_attach_product() {
 		$this->ajax_verify();
+		if ( ! current_user_can( 'edit_products' ) ) {
+			wp_send_json_error( array( 'message' => 'You do not have permission to edit WooCommerce products.' ), 403 );
+		}
 		$bt_product_id = $this->post_text( 'bt_product_id' );
-		$wc_target_id  = isset( $_POST['wc_target_id'] ) ? absint( wp_unslash( $_POST['wc_target_id'] ) ) : 0;
+		$wc_target_id  = absint( $this->post_raw( 'wc_target_id' ) );
 
 		if ( '' === $bt_product_id || $wc_target_id <= 0 ) {
 			wp_send_json_error( array( 'message' => 'BreakTopup product ID and WooCommerce product/variation ID are required.' ), 400 );
+		}
+		if ( ! current_user_can( 'edit_post', $wc_target_id ) ) {
+			wp_send_json_error( array( 'message' => 'You do not have permission to edit this product.' ), 403 );
 		}
 
 		$importer = $this->importer();
@@ -1869,7 +2073,7 @@ class Breaktopup_Settings {
 	public function ajax_preview_game_match() {
 		$this->ajax_verify();
 		$game_id      = $this->post_text( 'game_id' );
-		$wc_parent_id = isset( $_POST['wc_parent_id'] ) ? absint( wp_unslash( $_POST['wc_parent_id'] ) ) : 0;
+		$wc_parent_id = absint( $this->post_raw( 'wc_parent_id' ) );
 
 		if ( '' === $game_id ) {
 			wp_send_json_error( array( 'message' => 'Game ID is required.' ), 400 );
@@ -1893,8 +2097,12 @@ class Breaktopup_Settings {
 	 */
 	public function ajax_import_or_attach_game() {
 		$this->ajax_verify();
+		if ( ! current_user_can( 'edit_products' ) ) {
+			wp_send_json_error( array( 'message' => 'You do not have permission to edit WooCommerce products.' ), 403 );
+		}
 		$game_id = $this->post_text( 'game_id' );
-		$mode    = isset( $_POST['mode'] ) ? sanitize_key( wp_unslash( $_POST['mode'] ) ) : 'new';
+		$mode_raw = $this->post_raw( 'mode' );
+		$mode     = ( '' !== $mode_raw ) ? sanitize_key( $mode_raw ) : 'new';
 
 		if ( '' === $game_id ) {
 			wp_send_json_error( array( 'message' => 'Game ID is required.' ), 400 );
@@ -1906,15 +2114,30 @@ class Breaktopup_Settings {
 		}
 
 		if ( 'attach' === $mode ) {
-			$wc_parent_id = isset( $_POST['wc_parent_id'] ) ? absint( wp_unslash( $_POST['wc_parent_id'] ) ) : 0;
-			$mappings_raw = isset( $_POST['mappings_json'] ) ? (string) wp_unslash( $_POST['mappings_json'] ) : '[]';
-			$mappings     = json_decode( $mappings_raw, true );
+			$wc_parent_id = absint( $this->post_raw( 'wc_parent_id' ) );
+			if ( $wc_parent_id <= 0 ) {
+				wp_send_json_error( array( 'message' => 'WooCommerce parent product ID is required.' ), 400 );
+			}
+			if ( ! current_user_can( 'edit_post', $wc_parent_id ) ) {
+				wp_send_json_error( array( 'message' => 'You do not have permission to edit this product.' ), 403 );
+			}
+			$mappings_raw = $this->post_raw( 'mappings_json' );
+			if ( '' === $mappings_raw ) {
+				$mappings_raw = '[]';
+			}
+			if ( strlen( $mappings_raw ) > 65536 ) {
+				wp_send_json_error( array( 'message' => 'Mappings payload exceeds maximum allowed size.' ), 400 );
+			}
+			$mappings = json_decode( $mappings_raw, true, 4 );
 			if ( ! is_array( $mappings ) ) {
 				$mappings = array();
 			}
+			if ( count( $mappings ) > 500 ) {
+				wp_send_json_error( array( 'message' => 'Too many variation mappings (max 500).' ), 400 );
+			}
 			$pack_ids = array();
 			if ( isset( $_POST['pack_ids'] ) && is_array( $_POST['pack_ids'] ) ) {
-				$pack_ids = array_map( 'sanitize_text_field', wp_unslash( $_POST['pack_ids'] ) );
+				$pack_ids = $this->sanitize_pack_ids( $_POST['pack_ids'], 250 );
 			}
 			$options = array(
 				'keep_prices'    => ! empty( $_POST['keep_prices'] ),
@@ -1926,19 +2149,19 @@ class Breaktopup_Settings {
 
 		$options = array();
 		if ( isset( $_POST['pack_ids'] ) && is_array( $_POST['pack_ids'] ) ) {
-			$options['pack_ids'] = array_map( 'sanitize_text_field', wp_unslash( $_POST['pack_ids'] ) );
+			$options['pack_ids'] = $this->sanitize_pack_ids( $_POST['pack_ids'], 250 );
 		}
-		if ( isset( $_POST['status'] ) ) {
-			$options['status'] = sanitize_key( wp_unslash( $_POST['status'] ) );
+		if ( '' !== $this->post_raw( 'status' ) ) {
+			$options['status'] = sanitize_key( $this->post_raw( 'status' ) );
 		}
-		if ( isset( $_POST['title'] ) ) {
-			$options['title'] = sanitize_text_field( wp_unslash( $_POST['title'] ) );
+		if ( '' !== $this->post_raw( 'title' ) ) {
+			$options['title'] = $this->post_text( 'title' );
 		}
-		if ( isset( $_POST['attribute_name'] ) ) {
-			$options['attribute_name'] = sanitize_text_field( wp_unslash( $_POST['attribute_name'] ) );
+		if ( '' !== $this->post_raw( 'attribute_name' ) ) {
+			$options['attribute_name'] = $this->post_text( 'attribute_name' );
 		}
-		if ( isset( $_POST['category_id'] ) ) {
-			$options['category_id'] = absint( wp_unslash( $_POST['category_id'] ) );
+		if ( '' !== $this->post_raw( 'category_id' ) ) {
+			$options['category_id'] = absint( $this->post_raw( 'category_id' ) );
 		}
 		if ( ! empty( $_POST['sideload_image'] ) ) {
 			$options['sideload_image'] = true;
@@ -1954,12 +2177,12 @@ class Breaktopup_Settings {
 
 		$raw_games = isset( $_POST['games'] ) ? wp_unslash( $_POST['games'] ) : array();
 		if ( ! is_array( $raw_games ) ) {
-			$raw_games = array( $raw_games );
+			$raw_games = is_scalar( $raw_games ) ? array( $raw_games ) : array();
 		}
 
 		$game_ids = array();
 		foreach ( $raw_games as $raw ) {
-			if ( is_array( $raw ) ) {
+			if ( ! is_scalar( $raw ) ) {
 				continue;
 			}
 			$game_id = sanitize_text_field( trim( (string) $raw ) );
@@ -1971,6 +2194,9 @@ class Breaktopup_Settings {
 
 		if ( empty( $game_ids ) ) {
 			wp_send_json_error( array( 'message' => 'Select at least one game to import.' ), 400 );
+		}
+		if ( count( $game_ids ) > 25 ) {
+			wp_send_json_error( array( 'message' => 'Select at most 25 games per bulk import.' ), 400 );
 		}
 
 		$importer = $this->importer();
@@ -2153,15 +2379,21 @@ class Breaktopup_Settings {
 	 * AJAX: Name-check buy level (wallet spend; explicit confirmation required).
 	 */
 	public function ajax_namecheck_buy() {
-		$this->ajax_verify();
+		$nonce_ok = ( false !== check_ajax_referer( 'breaktopup_namecheck_buy_nonce', 'nonce', false ) );
+		if ( ! $nonce_ok || ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error(
+				array( 'message' => 'Unauthorized. Administrator privileges are required for this action.' ),
+				403
+			);
+		}
 		$this->require_namecheck_enabled();
 
-		$confirm = isset( $_POST['confirm'] ) && '1' === (string) wp_unslash( $_POST['confirm'] );
+		$confirm = '1' === $this->post_raw( 'confirm' );
 		if ( ! $confirm ) {
 			wp_send_json_error( array( 'message' => 'Confirmation required' ), 400 );
 		}
 
-		$level = isset( $_POST['level'] ) ? absint( $_POST['level'] ) : 0;
+		$level = absint( $this->post_raw( 'level' ) );
 		if ( ! in_array( $level, array( 2, 3, 4 ), true ) ) {
 			wp_send_json_error( array( 'message' => 'Invalid level. Choose level 2, 3, or 4.' ), 400 );
 		}

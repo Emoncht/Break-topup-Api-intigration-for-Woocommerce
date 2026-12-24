@@ -27,16 +27,27 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Breaktopup_Webhook {
 
-	const REST_NAMESPACE      = 'breaktopup/v1';
-	const TIMESTAMP_TOLERANCE = 300;
-	const DEDUPE_TTL          = 259200; // 72 hours.
-	const MAX_FORWARD_URLS    = 5;
-	const FORWARD_TIMEOUT     = 3;
-	const EVENT_LOG_LIMIT     = 50;
-	const EVENT_OPTION_PREFIX = 'breaktopup_evt_';
+	const REST_NAMESPACE       = 'breaktopup/v1';
+	const TIMESTAMP_TOLERANCE  = 300;
+	const DEDUPE_TTL           = 259200; // 72 hours.
+	const MAX_FORWARD_URLS     = 5;
+	const FORWARD_TIMEOUT      = 3;
+	const EVENT_LOG_LIMIT      = 50;
+	const EVENT_OPTION_PREFIX  = 'breaktopup_evt_';
+	const MAX_BODY_BYTES       = 1048576; // 1 MiB.
+	const MAX_EVENT_RETRIES    = 5;
+	const FWD_TRANSIENT_PREFIX = 'breaktopup_fwd_';
+	const FWD_TRANSIENT_TTL    = 600; // 10 minutes.
 
 	/** @var Breaktopup_Webhook|null */
 	private static $instance = null;
+
+	/**
+	 * Per-request claimed event tokens for ownership-checked release.
+	 *
+	 * @var array<string,array{token:string,retries:int,value:string}>
+	 */
+	protected $claimed_tokens = array();
 
 	/**
 	 * Singleton.
@@ -176,7 +187,8 @@ class Breaktopup_Webhook {
 	}
 
 	/**
-	 * Read a canonical header, falling back to its legacy X-ZepTopup-* equivalent.
+	 * Read a canonical header, optionally falling back to its legacy X-ZepTopup-* equivalent
+	 * when the breaktopup_allow_legacy_headers filter is enabled.
 	 *
 	 * @param string               $canonical Canonical header name.
 	 * @param string               $legacy    Legacy header name.
@@ -185,10 +197,52 @@ class Breaktopup_Webhook {
 	 */
 	protected function header_with_legacy( $canonical, $legacy, $request = null ) {
 		$value = $this->header_value( $canonical, $request );
-		if ( '' === $value && '' !== (string) $legacy ) {
-			$value = $this->header_value( $legacy, $request );
+		if ( '' !== $value ) {
+			return $value;
 		}
-		return $value;
+
+		if ( '' !== (string) $legacy ) {
+			$allow_legacy = function_exists( 'apply_filters' ) ? (bool) apply_filters( 'breaktopup_allow_legacy_headers', false ) : false;
+			if ( $allow_legacy ) {
+				return $this->header_value( $legacy, $request );
+			}
+		}
+
+		return '';
+	}
+
+	/**
+	 * Detect whether both a canonical header and its legacy equivalent were supplied.
+	 *
+	 * @param string               $canonical Canonical header name.
+	 * @param string               $legacy    Legacy header name.
+	 * @param WP_REST_Request|null $request   REST request when available.
+	 * @return bool
+	 */
+	protected function has_mixed_headers( $canonical, $legacy, $request = null ) {
+		if ( '' === (string) $legacy ) {
+			return false;
+		}
+		return '' !== $this->header_value( $canonical, $request ) && '' !== $this->header_value( $legacy, $request );
+	}
+
+	/**
+	 * Log an unauthenticated failure at most once per minute per route/reason.
+	 *
+	 * @param string $bucket  Throttle bucket key.
+	 * @param string $level   Log level.
+	 * @param string $message Log message.
+	 * @param array  $context Log context.
+	 */
+	protected function log_throttled( $bucket, $level, $message, $context = array() ) {
+		$key = 'breaktopup_wh_log_' . md5( (string) $bucket );
+		if ( function_exists( 'get_transient' ) && function_exists( 'set_transient' ) ) {
+			if ( false !== get_transient( $key ) ) {
+				return;
+			}
+			set_transient( $key, 1, 60 );
+		}
+		$this->log( $level, $message, $context );
 	}
 
 	/**
@@ -248,11 +302,18 @@ class Breaktopup_Webhook {
 	 * @return WP_REST_Response|array
 	 */
 	public function handle_rest_webhook( $request ) {
+		$content_length = $this->header_value( 'Content-Length', $request );
+		if ( '' !== $content_length && is_numeric( $content_length ) && (int) $content_length > self::MAX_BODY_BYTES ) {
+			return $this->rest_response( $this->payload_too_large() );
+		}
 		$raw = '';
 		if ( is_object( $request ) && method_exists( $request, 'get_body' ) ) {
 			$raw = (string) $request->get_body();
 		} elseif ( is_object( $request ) && method_exists( $request, 'get_json_params' ) ) {
 			$raw = '';
+		}
+		if ( strlen( $raw ) > self::MAX_BODY_BYTES ) {
+			return $this->rest_response( $this->payload_too_large() );
 		}
 		$result = $this->process_webhook( $raw, $request, false, 'rest' );
 		return $this->rest_response( $result );
@@ -265,9 +326,16 @@ class Breaktopup_Webhook {
 	 * @return WP_REST_Response|array
 	 */
 	public function handle_rest_receive( $request ) {
+		$content_length = $this->header_value( 'Content-Length', $request );
+		if ( '' !== $content_length && is_numeric( $content_length ) && (int) $content_length > self::MAX_BODY_BYTES ) {
+			return $this->rest_response( $this->payload_too_large() );
+		}
 		$raw = '';
 		if ( is_object( $request ) && method_exists( $request, 'get_body' ) ) {
 			$raw = (string) $request->get_body();
+		}
+		if ( strlen( $raw ) > self::MAX_BODY_BYTES ) {
+			return $this->rest_response( $this->payload_too_large() );
 		}
 		$result = $this->process_webhook( $raw, $request, true, 'rest' );
 		return $this->rest_response( $result );
@@ -282,8 +350,7 @@ class Breaktopup_Webhook {
 			return;
 		}
 		$flag = $_GET['breaktopup_webhook']; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$flag = is_scalar( $flag ) ? sanitize_key( (string) $flag ) : '';
-		if ( ! in_array( $flag, array( '1', 'receive' ), true ) ) {
+		if ( ! is_string( $flag ) || ! in_array( $flag, array( '1', 'receive' ), true ) ) {
 			return;
 		}
 
@@ -301,9 +368,12 @@ class Breaktopup_Webhook {
 		}
 
 		$is_receive = ( 'receive' === $flag );
-		$raw        = file_get_contents( 'php://input' );
+		$raw        = file_get_contents( 'php://input', false, null, 0, self::MAX_BODY_BYTES + 1 );
 		$raw        = is_string( $raw ) ? $raw : '';
-		$result     = $this->process_webhook( $raw, null, $is_receive, 'fallback' );
+		if ( strlen( $raw ) > self::MAX_BODY_BYTES ) {
+			$this->send_fallback_response( $this->payload_too_large() );
+		}
+		$result = $this->process_webhook( $raw, null, $is_receive, 'fallback' );
 		$this->send_fallback_response( $result );
 	}
 
@@ -399,11 +469,18 @@ class Breaktopup_Webhook {
 	 * @return bool True when this request owns the event (not a duplicate).
 	 */
 	protected function claim_event( $event_id ) {
-		$key     = self::EVENT_OPTION_PREFIX . md5( (string) $event_id );
+		$key     = self::EVENT_OPTION_PREFIX . hash( 'sha256', (string) $event_id );
 		$now     = time();
-		$expires = (string) ( $now + self::DEDUPE_TTL );
+		$expires = $now + self::DEDUPE_TTL;
+		$token   = $this->generate_token( 8 );
+		$value   = $expires . ':' . $token . ':0';
 
-		if ( add_option( $key, $expires, '', 'no' ) ) {
+		if ( add_option( $key, $value, '', 'no' ) ) {
+			$this->claimed_tokens[ $key ] = array(
+				'token'   => $token,
+				'retries' => 0,
+				'value'   => $value,
+			);
 			$roll = function_exists( 'wp_rand' ) ? wp_rand( 1, 25 ) : mt_rand( 1, 25 );
 			if ( 1 === $roll ) {
 				$this->cleanup_expired_events();
@@ -413,15 +490,10 @@ class Breaktopup_Webhook {
 
 		global $wpdb;
 		if ( ! $wpdb || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
-			if ( ! $wpdb || ! is_object( $wpdb ) ) {
-				// Last-resort transient check (still atomic via add_option under the hood).
-				$tkey = self::EVENT_OPTION_PREFIX . 't_' . md5( (string) $event_id );
-				return (bool) add_option( $tkey, $expires, '', 'no' );
-			}
 			return false;
 		}
 
-		$prev = $wpdb->suppress_errors( true );
+		$prev    = $wpdb->suppress_errors( true );
 		$current = $wpdb->get_var(
 			$wpdb->prepare(
 				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1",
@@ -431,18 +503,31 @@ class Breaktopup_Webhook {
 
 		if ( null === $current ) {
 			$wpdb->suppress_errors( $prev );
-			return (bool) add_option( $key, $expires, '', 'no' );
+			if ( add_option( $key, $value, '', 'no' ) ) {
+				$this->claimed_tokens[ $key ] = array(
+					'token'   => $token,
+					'retries' => 0,
+					'value'   => $value,
+				);
+				return true;
+			}
+			return false;
 		}
 
-		if ( (int) $current > $now ) {
+		$parts       = explode( ':', (string) $current );
+		$cur_expires = isset( $parts[0] ) ? (int) $parts[0] : 0;
+		$cur_retries = isset( $parts[2] ) ? (int) $parts[2] : 0;
+
+		if ( $cur_expires > $now || $cur_retries >= self::MAX_EVENT_RETRIES ) {
 			$wpdb->suppress_errors( $prev );
 			return false;
 		}
 
-		$updated = $wpdb->query(
+		$new_value = $expires . ':' . $token . ':' . $cur_retries;
+		$updated   = $wpdb->query(
 			$wpdb->prepare(
 				"UPDATE {$wpdb->options} SET option_value = %s, autoload = 'no' WHERE option_name = %s AND option_value = %s",
-				$expires,
+				$new_value,
 				$key,
 				(string) $current
 			)
@@ -453,6 +538,11 @@ class Breaktopup_Webhook {
 			if ( function_exists( 'wp_cache_delete' ) ) {
 				wp_cache_delete( $key, 'options' );
 			}
+			$this->claimed_tokens[ $key ] = array(
+				'token'   => $token,
+				'retries' => $cur_retries,
+				'value'   => $new_value,
+			);
 			return true;
 		}
 
@@ -460,7 +550,8 @@ class Breaktopup_Webhook {
 	}
 
 	/**
-	 * Release a claimed dedupe key so a failed transient apply can be retried.
+	 * Release a claimed dedupe key so a failed transient apply can be retried,
+	 * verifying token ownership and capping total retries.
 	 *
 	 * @param string $event_id Normalized event id.
 	 */
@@ -469,10 +560,52 @@ class Breaktopup_Webhook {
 		if ( '' === $event_id ) {
 			return;
 		}
-		$key = self::EVENT_OPTION_PREFIX . md5( $event_id );
-		delete_option( $key );
+		$key = self::EVENT_OPTION_PREFIX . hash( 'sha256', $event_id );
+		if ( ! isset( $this->claimed_tokens[ $key ] ) ) {
+			return;
+		}
+
+		$claim = $this->claimed_tokens[ $key ];
+		unset( $this->claimed_tokens[ $key ] );
+
+		if ( $claim['retries'] >= self::MAX_EVENT_RETRIES ) {
+			return;
+		}
+
+		global $wpdb;
+		if ( ! $wpdb || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
+			return;
+		}
+
+		$released_value = ( time() - 1 ) . ':' . $claim['token'] . ':' . ( $claim['retries'] + 1 );
+		$prev           = $wpdb->suppress_errors( true );
+		$wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+				$released_value,
+				$key,
+				$claim['value']
+			)
+		);
+		$wpdb->suppress_errors( $prev );
+
 		if ( function_exists( 'wp_cache_delete' ) ) {
 			wp_cache_delete( $key, 'options' );
+		}
+	}
+
+	/**
+	 * Generate a random hex token.
+	 *
+	 * @param int $bytes Byte length.
+	 * @return string
+	 */
+	protected function generate_token( $bytes = 16 ) {
+		$bytes = max( 4, (int) $bytes );
+		try {
+			return bin2hex( random_bytes( $bytes ) );
+		} catch ( \Throwable $e ) {
+			return substr( hash( 'sha256', uniqid( 'bt_', true ) ), 0, $bytes * 2 );
 		}
 	}
 
@@ -484,13 +617,14 @@ class Breaktopup_Webhook {
 		if ( ! $wpdb || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
 			return;
 		}
-		$like = method_exists( $wpdb, 'esc_like' ) ? $wpdb->esc_like( self::EVENT_OPTION_PREFIX ) . '%' : 'breaktopup\\_evt\\_%';
-		$prev = $wpdb->suppress_errors( true );
-		$names = $wpdb->get_col(
+		$like   = method_exists( $wpdb, 'esc_like' ) ? $wpdb->esc_like( self::EVENT_OPTION_PREFIX ) . '%' : 'breaktopup\\_evt\\_%';
+		$cutoff = time() - 3600;
+		$prev   = $wpdb->suppress_errors( true );
+		$names  = $wpdb->get_col(
 			$wpdb->prepare(
-				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) < %d LIMIT 20",
+				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) < %d LIMIT 20",
 				$like,
-				time()
+				$cutoff
 			)
 		);
 		if ( is_array( $names ) && ! empty( $names ) ) {
@@ -521,11 +655,16 @@ class Breaktopup_Webhook {
 	 */
 	protected function process_webhook( $raw_body, $request = null, $is_receive = false, $surface = 'rest' ) {
 		$raw_body = is_string( $raw_body ) ? $raw_body : '';
-		$route    = $is_receive ? 'receive' : 'primary';
-		$secret   = trim( (string) $this->setting( 'webhook_secret', '' ) );
+		if ( strlen( $raw_body ) > self::MAX_BODY_BYTES ) {
+			return $this->payload_too_large();
+		}
+
+		$route  = $is_receive ? 'receive' : 'primary';
+		$secret = trim( (string) $this->setting( 'webhook_secret', '' ) );
 
 		if ( '' === $secret ) {
-			$this->log(
+			$this->log_throttled(
+				'missing_secret_' . $route,
 				'warning',
 				'BreakTopup webhook rejected: signing secret is not configured.',
 				array(
@@ -537,43 +676,78 @@ class Breaktopup_Webhook {
 				'status' => 503,
 				'body'   => array(
 					'ok'    => false,
-					'error' => 'webhook_not_configured',
+					'error' => 'service_unavailable',
 				),
 			);
 		}
 
 		if ( $is_receive ) {
 			$router_secret = trim( (string) $this->setting( 'router_secret', '' ) );
-			if ( '' !== $router_secret ) {
-				$provided = $this->header_value( 'X-Breaktopup-Router-Secret', $request );
-				if ( '' === $provided || ! hash_equals( $router_secret, $provided ) ) {
-					$this->log(
-						'warning',
-						'BreakTopup webhook rejected: router secret mismatch or missing.',
-						array(
-							'surface' => $surface,
-							'route'   => $route,
-						)
-					);
-					return $this->unauthorized();
-				}
+			if ( '' === $router_secret ) {
+				$this->log_throttled(
+					'missing_router_secret_' . $route,
+					'warning',
+					'BreakTopup webhook rejected: router secret is not configured.',
+					array(
+						'surface' => $surface,
+						'route'   => $route,
+					)
+				);
+				return array(
+					'status' => 503,
+					'body'   => array(
+						'ok'    => false,
+						'error' => 'service_unavailable',
+					),
+				);
+			}
+			$provided = $this->header_value( 'X-Breaktopup-Router-Secret', $request );
+			if ( '' === $provided || ! hash_equals( $router_secret, $provided ) ) {
+				$this->log_throttled(
+					'router_auth_' . $route,
+					'warning',
+					'BreakTopup webhook rejected: router secret mismatch or missing.',
+					array(
+						'surface' => $surface,
+						'route'   => $route,
+					)
+				);
+				return $this->unauthorized();
 			}
 		}
 
-		$signature = $this->header_with_legacy( 'X-BreakTopup-Signature', 'X-ZepTopup-Signature', $request );
-		$timestamp = $this->header_with_legacy( 'X-BreakTopup-Timestamp', 'X-ZepTopup-Timestamp', $request );
+		if (
+			$this->has_mixed_headers( 'X-BreakTopup-Signature', 'X-ZepTopup-Signature', $request )
+			|| $this->has_mixed_headers( 'X-BreakTopup-Timestamp', 'X-ZepTopup-Timestamp', $request )
+			|| $this->has_mixed_headers( 'X-BreakTopup-Event-Id', 'X-ZepTopup-Event-Id', $request )
+		) {
+			$this->log_throttled(
+				'mixed_headers_' . $route,
+				'warning',
+				'BreakTopup webhook rejected: mixed canonical and legacy headers.',
+				array(
+					'surface' => $surface,
+					'route'   => $route,
+				)
+			);
+			return $this->unauthorized();
+		}
+
+		$signature    = $this->header_with_legacy( 'X-BreakTopup-Signature', 'X-ZepTopup-Signature', $request );
+		$timestamp    = $this->header_with_legacy( 'X-BreakTopup-Timestamp', 'X-ZepTopup-Timestamp', $request );
 		$event_id_raw = $this->header_with_legacy( 'X-BreakTopup-Event-Id', 'X-ZepTopup-Event-Id', $request );
 
 		if ( ! $this->verify_signature( $raw_body, $timestamp, $signature, $secret ) ) {
-			$this->log(
+			$this->log_throttled(
+				'sig_fail_' . $route,
 				'warning',
 				'BreakTopup webhook rejected: invalid or stale signature.',
 				array(
-					'surface'        => $surface,
-					'route'          => $route,
-					'has_signature'  => '' !== $signature ? 1 : 0,
-					'has_timestamp'  => '' !== $timestamp ? 1 : 0,
-					'body_bytes'     => strlen( $raw_body ),
+					'surface'       => $surface,
+					'route'         => $route,
+					'has_signature' => '' !== $signature ? 1 : 0,
+					'has_timestamp' => '' !== $timestamp ? 1 : 0,
+					'body_bytes'    => strlen( $raw_body ),
 				)
 			);
 			return $this->unauthorized();
@@ -603,15 +777,22 @@ class Breaktopup_Webhook {
 			$remote_status = ( isset( $remote_order['status'] ) && is_scalar( $remote_order['status'] ) )
 				? strtolower( trim( (string) $remote_order['status'] ) )
 				: '';
-			if ( '' === $partner || '' === $remote_status ) {
+			$allowed_statuses = array( 'pending', 'processing', 'review', 'success', 'partial', 'failed', 'completed', 'cancelled', 'canceled', 'refunded' );
+			if ( '' === $partner || strlen( $partner ) > 128 || '' === $remote_status || ! in_array( $remote_status, $allowed_statuses, true ) ) {
 				return $this->malformed( 'malformed_order' );
 			}
 		}
 
-		if ( '' === $event_id_raw && is_array( $payload ) && isset( $payload['id'] ) && is_scalar( $payload['id'] ) ) {
-			$event_id_raw = trim( (string) $payload['id'] );
+		$header_event_id = $this->normalize_event_id( $event_id_raw );
+		$body_event_id   = ( isset( $payload['id'] ) && is_scalar( $payload['id'] ) )
+			? $this->normalize_event_id( (string) $payload['id'] )
+			: '';
+
+		if ( '' !== $header_event_id && '' !== $body_event_id && ! hash_equals( $body_event_id, $header_event_id ) ) {
+			return $this->malformed( 'event_id_mismatch' );
 		}
-		$event_id = $this->normalize_event_id( $event_id_raw );
+
+		$event_id = '' !== $body_event_id ? $body_event_id : $header_event_id;
 		if ( '' === $event_id ) {
 			return $this->malformed( 'missing_event_id' );
 		}
@@ -741,6 +922,21 @@ class Breaktopup_Webhook {
 		);
 	}
 
+	/**
+	 * Build a 413 Payload Too Large response.
+	 *
+	 * @return array{status:int,body:array}
+	 */
+	protected function payload_too_large() {
+		return array(
+			'status' => 413,
+			'body'   => array(
+				'ok'    => false,
+				'error' => 'payload_too_large',
+			),
+		);
+	}
+
 	// ==================================================================
 	// Event handling + routing
 	// ==================================================================
@@ -791,7 +987,7 @@ class Breaktopup_Webhook {
 				try {
 					$queued = (bool) $engine->schedule_async(
 						'breaktopup_apply_order_update',
-						array( $order_id, $item_id, $remote_order ),
+						array( $order_id, $item_id ),
 						null,
 						false
 					);
@@ -805,24 +1001,41 @@ class Breaktopup_Webhook {
 				return $entry;
 			}
 
-			// Action Scheduler unavailable or enqueue failed: apply directly under item lock (or WP-Cron fallback if busy).
-			if ( $engine && method_exists( $engine, 'apply_remote_order' ) ) {
-				$lock_name     = method_exists( $engine, 'item_lock_name' ) ? $engine->item_lock_name( $order_id, $item_id ) : '';
-				$lock_acquired = false;
-				if ( '' !== $lock_name && method_exists( $engine, 'acquire_lock' ) ) {
-					$lock_acquired = (bool) $engine->acquire_lock( $lock_name );
-					if ( ! $lock_acquired && method_exists( $engine, 'schedule_async' ) ) {
-						$deferred = (bool) $engine->schedule_async(
-							'breaktopup_apply_order_update',
-							array( $order_id, $item_id, $remote_order ),
-							time() + 10,
-							false
-						);
-						$entry['action'] = $deferred ? 'queued_async' : 'apply_error';
-						return $entry;
-					}
-				}
+			// Action Scheduler unavailable or enqueue failed: apply directly under item lock (or defer if busy).
+			if ( $engine && is_callable( array( $engine, 'apply_remote_order_locked' ) ) ) {
 				try {
+					$applied         = (bool) $engine->apply_remote_order_locked( $order_id, $item_id, $remote_order, 'webhook' );
+					$entry['action'] = $applied ? 'applied_direct' : 'ignored_stale_or_unsupported';
+				} catch ( \Throwable $e ) {
+					$entry['action'] = 'apply_error';
+					$this->log(
+						'error',
+						'BreakTopup webhook direct apply failed.',
+						array(
+							'order_id' => $order_id,
+							'item_id'  => $item_id,
+							'error'    => $e->getMessage(),
+						)
+					);
+				}
+			} elseif ( $engine && is_callable( array( $engine, 'apply_remote_order' ) ) ) {
+				$lock_name     = '';
+				$lock_acquired = false;
+				try {
+					$lock_name = is_callable( array( $engine, 'item_lock_name' ) ) ? (string) $engine->item_lock_name( $order_id, $item_id ) : '';
+					if ( '' !== $lock_name && is_callable( array( $engine, 'acquire_lock' ) ) ) {
+						$lock_acquired = (bool) $engine->acquire_lock( $lock_name );
+						if ( ! $lock_acquired && is_callable( array( $engine, 'schedule_async' ) ) ) {
+							$deferred = (bool) $engine->schedule_async(
+								'breaktopup_apply_order_update',
+								array( $order_id, $item_id ),
+								time() + 10,
+								false
+							);
+							$entry['action'] = $deferred ? 'queued_async' : 'apply_error';
+							return $entry;
+						}
+					}
 					$applied         = (bool) $engine->apply_remote_order( $order_id, $item_id, $remote_order, 'webhook' );
 					$entry['action'] = $applied ? 'applied_direct' : 'ignored_stale_or_unsupported';
 				} catch ( \Throwable $e ) {
@@ -837,8 +1050,12 @@ class Breaktopup_Webhook {
 						)
 					);
 				} finally {
-					if ( $lock_acquired && '' !== $lock_name && method_exists( $engine, 'release_lock' ) ) {
-						$engine->release_lock( $lock_name );
+					if ( $lock_acquired && '' !== $lock_name && is_callable( array( $engine, 'release_lock' ) ) ) {
+						try {
+							$engine->release_lock( $lock_name );
+						} catch ( \Throwable $e ) {
+							unset( $e );
+						}
 					}
 				}
 			} else {
@@ -860,22 +1077,28 @@ class Breaktopup_Webhook {
 			$urls = $this->get_forwarding_urls();
 			if ( ! empty( $urls ) ) {
 				if ( function_exists( 'as_enqueue_async_action' ) ) {
-					try {
-						$job_id = as_enqueue_async_action(
-							'breaktopup_forward_webhook',
-							array( $urls, $raw_body, $signature, $timestamp, $event_id_raw ),
-							'breaktopup'
-						);
-						if ( $job_id ) {
-							$entry['action'] = 'forward_queued';
-							return $entry;
+					$fwd_token = $this->store_forward_payload( $raw_body, $signature, $timestamp, $event_id_raw );
+					if ( '' !== $fwd_token ) {
+						try {
+							$job_id = as_enqueue_async_action(
+								'breaktopup_forward_webhook',
+								array( $urls, $fwd_token ),
+								'breaktopup'
+							);
+							if ( $job_id ) {
+								$entry['action'] = 'forward_queued';
+								return $entry;
+							}
+						} catch ( \Throwable $e ) {
+							unset( $e );
 						}
-					} catch ( \Throwable $e ) {
-						unset( $e );
+						if ( function_exists( 'delete_transient' ) ) {
+							delete_transient( self::FWD_TRANSIENT_PREFIX . $fwd_token );
+						}
 					}
 				}
 
-				$forwarded = $this->forward_to_urls( $urls, $raw_body, $signature, $timestamp, $event_id_raw );
+				$forwarded                 = $this->forward_to_urls( $urls, $raw_body, $signature, $timestamp, $event_id_raw );
 				$entry['forwarded_ok']     = (int) $forwarded['ok'];
 				$entry['forwarded_failed'] = (int) $forwarded['failed'];
 				$entry['action']           = $forwarded['ok'] > 0 ? 'forwarded' : 'forward_failed';
@@ -916,7 +1139,7 @@ class Breaktopup_Webhook {
 
 		$allow_insecure = function_exists( 'apply_filters' ) ? (bool) apply_filters( 'breaktopup_allow_insecure_forward_http', false ) : false;
 		$self_host      = function_exists( 'home_url' ) ? strtolower( (string) parse_url( home_url(), PHP_URL_HOST ) ) : '';
-		$self_path      = function_exists( 'home_url' ) ? rtrim( (string) parse_url( home_url(), PHP_URL_PATH ), '/' ) : '';
+		$self_path      = function_exists( 'home_url' ) ? rtrim( strtolower( (string) parse_url( home_url(), PHP_URL_PATH ) ), '/' ) : '';
 
 		$urls = array();
 		foreach ( $lines as $line ) {
@@ -931,16 +1154,29 @@ class Breaktopup_Webhook {
 			if ( ! is_string( $clean ) || '' === $clean ) {
 				continue;
 			}
-			$scheme = strtolower( (string) parse_url( $clean, PHP_URL_SCHEME ) );
-			$host   = strtolower( (string) parse_url( $clean, PHP_URL_HOST ) );
-			$path   = rtrim( (string) parse_url( $clean, PHP_URL_PATH ), '/' );
+			$parts = parse_url( $clean );
+			if ( ! is_array( $parts ) || empty( $parts['host'] ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
+				continue;
+			}
+			$scheme          = isset( $parts['scheme'] ) ? strtolower( (string) $parts['scheme'] ) : '';
+			$host            = strtolower( (string) $parts['host'] );
+			$path            = isset( $parts['path'] ) ? rtrim( strtolower( (string) $parts['path'] ), '/' ) : '';
 			$allowed_schemes = $allow_insecure ? array( 'http', 'https' ) : array( 'https' );
 			if ( ! in_array( $scheme, $allowed_schemes, true ) || '' === $host ) {
 				continue;
 			}
-			// Skip self-targeting forwarding URLs to prevent loops.
-			if ( '' !== $self_host && $host === $self_host && false !== stripos( $path, $self_path . '/wp-json/' . self::REST_NAMESPACE . '/webhook' ) ) {
-				continue;
+			// Skip self-targeting forwarding URLs to prevent loops (REST path, rest_route, or fallback query).
+			if ( '' !== $self_host && $host === $self_host ) {
+				$query_params = array();
+				if ( ! empty( $parts['query'] ) ) {
+					parse_str( (string) $parts['query'], $query_params );
+				}
+				$is_self_rest     = false !== strpos( $path, $self_path . '/wp-json/' . strtolower( self::REST_NAMESPACE ) . '/webhook' );
+				$is_self_fallback = isset( $query_params['breaktopup_webhook'] );
+				$is_self_route    = isset( $query_params['rest_route'] ) && is_string( $query_params['rest_route'] ) && false !== stripos( $query_params['rest_route'], self::REST_NAMESPACE . '/webhook' );
+				if ( $is_self_rest || $is_self_fallback || $is_self_route ) {
+					continue;
+				}
 			}
 			if ( ! in_array( $clean, $urls, true ) ) {
 				$urls[] = $clean;
@@ -953,19 +1189,196 @@ class Breaktopup_Webhook {
 	}
 
 	/**
+	 * Derive a symmetric key for encrypting short-lived forward transients.
+	 *
+	 * @return string Raw 32-byte key.
+	 */
+	protected function get_forward_key() {
+		$salt = function_exists( 'wp_salt' ) ? (string) wp_salt( 'auth' ) : ( defined( 'NONCE_SALT' ) ? (string) NONCE_SALT : __FILE__ );
+		return hash( 'sha256', $salt . '|breaktopup_fwd', true );
+	}
+
+	/**
+	 * Encrypt and store a webhook forward payload in a short-lived transient.
+	 *
+	 * @param string $raw_body  Raw body.
+	 * @param string $signature Signature header.
+	 * @param string $timestamp Timestamp header.
+	 * @param string $event_id  Event ID header.
+	 * @return string Token or empty string on failure.
+	 */
+	protected function store_forward_payload( $raw_body, $signature, $timestamp, $event_id ) {
+		if ( ! function_exists( 'set_transient' ) || ! function_exists( 'openssl_encrypt' ) ) {
+			return '';
+		}
+		$payload = array(
+			'raw_body'  => (string) $raw_body,
+			'signature' => (string) $signature,
+			'timestamp' => (string) $timestamp,
+			'event_id'  => (string) $event_id,
+		);
+		$json = function_exists( 'wp_json_encode' ) ? wp_json_encode( $payload ) : json_encode( $payload );
+		if ( ! is_string( $json ) || '' === $json ) {
+			return '';
+		}
+
+		try {
+			$iv = random_bytes( 12 );
+		} catch ( \Throwable $e ) {
+			return '';
+		}
+		$tag        = '';
+		$ciphertext = openssl_encrypt( $json, 'aes-256-gcm', $this->get_forward_key(), OPENSSL_RAW_DATA, $iv, $tag );
+		if ( false === $ciphertext || '' === $tag ) {
+			return '';
+		}
+
+		$token = $this->generate_token( 16 );
+		$saved = set_transient(
+			self::FWD_TRANSIENT_PREFIX . $token,
+			array(
+				'iv'  => base64_encode( $iv ),
+				'tag' => base64_encode( $tag ),
+				'ct'  => base64_encode( $ciphertext ),
+			),
+			self::FWD_TRANSIENT_TTL
+		);
+
+		return $saved ? $token : '';
+	}
+
+	/**
+	 * Load, decrypt, and immediately delete a stored forward payload.
+	 *
+	 * @param string $token Forward transient token.
+	 * @return array|null
+	 */
+	protected function consume_forward_payload( $token ) {
+		if ( ! function_exists( 'get_transient' ) || ! function_exists( 'delete_transient' ) || ! function_exists( 'openssl_decrypt' ) ) {
+			return null;
+		}
+		$tkey   = self::FWD_TRANSIENT_PREFIX . $token;
+		$sealed = get_transient( $tkey );
+		delete_transient( $tkey );
+
+		if ( ! is_array( $sealed ) || empty( $sealed['iv'] ) || empty( $sealed['tag'] ) || empty( $sealed['ct'] ) ) {
+			return null;
+		}
+
+		$iv         = base64_decode( (string) $sealed['iv'], true );
+		$tag        = base64_decode( (string) $sealed['tag'], true );
+		$ciphertext = base64_decode( (string) $sealed['ct'], true );
+		if ( false === $iv || false === $tag || false === $ciphertext ) {
+			return null;
+		}
+
+		$json = openssl_decrypt( $ciphertext, 'aes-256-gcm', $this->get_forward_key(), OPENSSL_RAW_DATA, $iv, $tag );
+		if ( false === $json ) {
+			return null;
+		}
+
+		$data = json_decode( $json, true );
+		return is_array( $data ) ? $data : null;
+	}
+
+	/**
+	 * Validate a forwarding target URL and its resolved DNS A + AAAA records
+	 * against private, reserved, loopback, and link-local IP ranges.
+	 *
+	 * @param string $url Target URL.
+	 * @return bool
+	 */
+	protected function validate_forward_url( $url ) {
+		if ( ! is_string( $url ) || '' === trim( $url ) || preg_match( '/[\x00-\x1F\x7F]/', $url ) ) {
+			return false;
+		}
+
+		$parts = parse_url( $url );
+		if ( ! is_array( $parts ) || empty( $parts['host'] ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
+			return false;
+		}
+
+		$allow_insecure  = function_exists( 'apply_filters' ) ? (bool) apply_filters( 'breaktopup_allow_insecure_forward_http', false ) : false;
+		$allowed_schemes = $allow_insecure ? array( 'http', 'https' ) : array( 'https' );
+		$scheme          = isset( $parts['scheme'] ) ? strtolower( (string) $parts['scheme'] ) : '';
+		if ( ! in_array( $scheme, $allowed_schemes, true ) ) {
+			return false;
+		}
+
+		$host = trim( (string) $parts['host'], '[]' );
+		if ( '' === $host ) {
+			return false;
+		}
+
+		if ( false !== filter_var( $host, FILTER_VALIDATE_IP ) ) {
+			return false !== filter_var( $host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE );
+		}
+
+		$ips = array();
+		if ( function_exists( 'dns_get_record' ) ) {
+			$records = @dns_get_record( $host, DNS_A | DNS_AAAA );
+			if ( is_array( $records ) ) {
+				foreach ( $records as $rec ) {
+					if ( isset( $rec['ip'] ) && is_string( $rec['ip'] ) ) {
+						$ips[] = $rec['ip'];
+					} elseif ( isset( $rec['ipv6'] ) && is_string( $rec['ipv6'] ) ) {
+						$ips[] = $rec['ipv6'];
+					}
+				}
+			}
+		}
+		if ( empty( $ips ) && function_exists( 'gethostbynamel' ) ) {
+			$v4 = @gethostbynamel( $host );
+			if ( is_array( $v4 ) ) {
+				$ips = $v4;
+			}
+		}
+
+		if ( empty( $ips ) ) {
+			return false;
+		}
+
+		foreach ( $ips as $ip ) {
+			if ( false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
 	 * Action Scheduler handler for asynchronous webhook forwarding.
 	 *
-	 * @param string[] $urls      Forwarding URLs.
-	 * @param string   $raw_body  Original raw request body.
-	 * @param string   $signature Original X-BreakTopup-Signature value.
-	 * @param string   $timestamp Original X-BreakTopup-Timestamp value.
-	 * @param string   $event_id  Original X-BreakTopup-Event-Id value.
+	 * Supports both encrypted transient tokens (new) and legacy 5-arg calls.
+	 *
+	 * @param string[]    $urls          Forwarding URLs.
+	 * @param string      $token_or_body Encrypted transient token or legacy raw body.
+	 * @param string|null $signature     Legacy X-BreakTopup-Signature value.
+	 * @param string|null $timestamp     Legacy X-BreakTopup-Timestamp value.
+	 * @param string|null $event_id      Legacy X-BreakTopup-Event-Id value.
 	 */
-	public function handle_async_forward( $urls, $raw_body, $signature, $timestamp, $event_id ) {
-		if ( ! is_array( $urls ) || empty( $urls ) ) {
+	public function handle_async_forward( $urls, $token_or_body = '', $signature = null, $timestamp = null, $event_id = null ) {
+		if ( ! $this->is_router_enabled() || ! is_array( $urls ) || empty( $urls ) ) {
 			return;
 		}
-		$this->forward_to_urls( $urls, (string) $raw_body, (string) $signature, (string) $timestamp, (string) $event_id );
+
+		if ( null === $signature && null === $timestamp && null === $event_id && is_string( $token_or_body ) && preg_match( '/^[a-f0-9]{32}$/', $token_or_body ) ) {
+			$data = $this->consume_forward_payload( $token_or_body );
+			if ( ! is_array( $data ) ) {
+				return;
+			}
+			$this->forward_to_urls(
+				$urls,
+				isset( $data['raw_body'] ) ? (string) $data['raw_body'] : '',
+				isset( $data['signature'] ) ? (string) $data['signature'] : '',
+				isset( $data['timestamp'] ) ? (string) $data['timestamp'] : '',
+				isset( $data['event_id'] ) ? (string) $data['event_id'] : ''
+			);
+			return;
+		}
+
+		$this->forward_to_urls( $urls, (string) $token_or_body, (string) $signature, (string) $timestamp, (string) $event_id );
 	}
 
 	/**
@@ -982,12 +1395,24 @@ class Breaktopup_Webhook {
 	 * @return array{ok:int,failed:int}
 	 */
 	protected function forward_to_urls( $urls, $raw_body, $signature, $timestamp, $event_id ) {
-		$router_secret = trim( (string) $this->setting( 'router_secret', '' ) );
+		if ( ! $this->is_router_enabled() ) {
+			return array(
+				'ok'     => 0,
+				'failed' => 0,
+			);
+		}
+
+		$strip_ctl = static function ( $val ) {
+			$cleaned = preg_replace( '/[\r\n\0]/', '', (string) $val );
+			return is_string( $cleaned ) ? $cleaned : '';
+		};
+
+		$router_secret = $strip_ctl( trim( (string) $this->setting( 'router_secret', '' ) ) );
 		$headers       = array(
-			'Content-Type'            => 'application/json',
-			'X-BreakTopup-Signature'  => (string) $signature,
-			'X-BreakTopup-Timestamp'  => (string) $timestamp,
-			'X-BreakTopup-Event-Id'   => (string) $event_id,
+			'Content-Type'           => 'application/json',
+			'X-BreakTopup-Signature' => $strip_ctl( $signature ),
+			'X-BreakTopup-Timestamp' => $strip_ctl( $timestamp ),
+			'X-BreakTopup-Event-Id'  => $strip_ctl( $event_id ),
 		);
 		if ( '' !== $router_secret ) {
 			$headers['X-Breaktopup-Router-Secret'] = $router_secret;
@@ -997,23 +1422,23 @@ class Breaktopup_Webhook {
 		$failed = 0;
 
 		foreach ( array_slice( $urls, 0, self::MAX_FORWARD_URLS ) as $url ) {
-			$post_fn = function_exists( 'wp_safe_remote_post' ) ? 'wp_safe_remote_post' : ( function_exists( 'wp_remote_post' ) ? 'wp_remote_post' : '' );
-			if ( '' === $post_fn ) {
+			if ( ! function_exists( 'wp_safe_remote_post' ) || ! $this->validate_forward_url( $url ) ) {
 				$failed++;
 				continue;
 			}
 
 			$host     = (string) parse_url( $url, PHP_URL_HOST );
-			$response = $post_fn(
+			$response = wp_safe_remote_post(
 				$url,
 				array(
-					'timeout'     => self::FORWARD_TIMEOUT,
-					'blocking'    => true,
-					'redirection' => 0,
-					'sslverify'   => true,
-					'headers'     => $headers,
-					'body'        => $raw_body,
-					'data_format' => 'body',
+					'timeout'            => self::FORWARD_TIMEOUT,
+					'blocking'           => true,
+					'redirection'        => 0,
+					'reject_unsafe_urls' => true,
+					'sslverify'          => true,
+					'headers'            => $headers,
+					'body'               => $raw_body,
+					'data_format'        => 'body',
 				)
 			);
 
@@ -1101,14 +1526,30 @@ class Breaktopup_Webhook {
 			}
 		}
 
-		$log = get_option( 'breaktopup_webhook_events', array() );
-		if ( ! is_array( $log ) ) {
-			$log = array();
+		$lock_key      = 'breaktopup_evt_log_lock';
+		$lock_acquired = function_exists( 'add_option' ) ? add_option( $lock_key, (string) ( time() + 2 ), '', 'no' ) : false;
+		if ( ! $lock_acquired && function_exists( 'get_option' ) && function_exists( 'delete_option' ) ) {
+			$existing = (int) get_option( $lock_key, 0 );
+			if ( $existing > 0 && $existing < time() ) {
+				delete_option( $lock_key );
+				$lock_acquired = add_option( $lock_key, (string) ( time() + 2 ), '', 'no' );
+			}
 		}
-		$log[] = $clean;
-		if ( count( $log ) > self::EVENT_LOG_LIMIT ) {
-			$log = array_slice( $log, -self::EVENT_LOG_LIMIT );
+
+		try {
+			$log = get_option( 'breaktopup_webhook_events', array() );
+			if ( ! is_array( $log ) ) {
+				$log = array();
+			}
+			$log[] = $clean;
+			if ( count( $log ) > self::EVENT_LOG_LIMIT ) {
+				$log = array_slice( $log, -self::EVENT_LOG_LIMIT );
+			}
+			update_option( 'breaktopup_webhook_events', array_values( $log ), false );
+		} finally {
+			if ( $lock_acquired && function_exists( 'delete_option' ) ) {
+				delete_option( $lock_key );
+			}
 		}
-		update_option( 'breaktopup_webhook_events', array_values( $log ), false );
 	}
 }

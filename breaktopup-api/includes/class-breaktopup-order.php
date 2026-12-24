@@ -16,9 +16,12 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Breaktopup_Order {
 
-	const LOCK_TTL            = 1800;
-	const MAX_RETRY_ATTEMPTS  = 8;
-	const POLL_FAST_INTERVAL  = 15;
+	const LOCK_TTL             = 1800;
+	const MAX_RETRY_ATTEMPTS   = 8;
+	const MAX_RECOVER_ATTEMPTS = 3;
+	const MAX_COOLDOWN_DEFERS  = 12;
+	const MAX_POLL_AGE_SECONDS = 604800; // 7 days.
+	const POLL_FAST_INTERVAL   = 15;
 	const POLL_FAST_POLLS     = 20;
 	const POLL_MEDIUM_POLLS   = 40;
 	const POLL_MEDIUM_INTERVAL = 60;
@@ -54,7 +57,7 @@ class Breaktopup_Order {
 		// Action Scheduler / WP-Cron handlers. Third arg defaults keep legacy 2-arg scheduling safe.
 		add_action( 'breaktopup_submit_item', array( $this, 'handle_submit_action' ), 10, 3 );
 		add_action( 'breaktopup_poll_order', array( $this, 'handle_poll_action' ), 10, 3 );
-		add_action( 'breaktopup_apply_order_update', array( $this, 'handle_webhook_update' ), 10, 3 );
+		add_action( 'breaktopup_apply_order_update', array( $this, 'handle_webhook_update' ), 10, 4 );
 		add_action( 'breaktopup_retry_awaiting_balance', array( $this, 'retry_awaiting_balance_items' ) );
 	}
 
@@ -128,8 +131,11 @@ class Breaktopup_Order {
 		if ( is_bool( $value ) ) {
 			return $value;
 		}
+		if ( ! is_scalar( $value ) ) {
+			return false;
+		}
 		if ( is_numeric( $value ) ) {
-			return ( (float) $value ) > 0;
+			return is_finite( (float) $value ) && ( (float) $value ) > 0;
 		}
 		$value = strtolower( trim( (string) $value ) );
 		return in_array( $value, array( 'yes', '1', 'true', 'on' ), true );
@@ -138,36 +144,71 @@ class Breaktopup_Order {
 	/**
 	 * Multibyte-safe string length.
 	 *
-	 * @param string $value Value.
+	 * @param mixed $value Value.
 	 * @return int
 	 */
 	protected function text_length( $value ) {
+		if ( ! is_scalar( $value ) ) {
+			return 0;
+		}
 		return function_exists( 'mb_strlen' ) ? mb_strlen( (string) $value, 'UTF-8' ) : strlen( (string) $value );
 	}
 
 	/**
-	 * Whether the value contains control or invisible formatting characters.
+	 * Whether the value contains control, C1, bidi or invisible formatting characters (fail-closed).
 	 *
-	 * @param string $value Value.
+	 * @param mixed $value Value.
 	 * @return bool
 	 */
 	protected function has_invisible_chars( $value ) {
-		return (bool) preg_match( '/[\x00-\x1F\x7F]|[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2064}\x{FEFF}]/u', (string) $value );
+		if ( ! is_scalar( $value ) ) {
+			return true;
+		}
+		$matched = preg_match(
+			'/[\x00-\x1F\x7F]|[\x{0080}-\x{009F}\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2064}\x{2066}-\x{2069}\x{FEFF}]/u',
+			(string) $value
+		);
+		return false === $matched || 1 === $matched;
 	}
 
 	/**
-	 * Trim, strip tags and cap a message for storage in item meta.
+	 * Trim, strip tags/invisible chars and cap a message for storage in item meta.
 	 *
-	 * @param string $message Message.
-	 * @param int    $max     Max characters.
+	 * @param mixed $message Message.
+	 * @param int   $max     Max characters.
 	 * @return string
 	 */
 	protected function sanitize_message( $message, $max = 500 ) {
-		$message = trim( sanitize_text_field( (string) $message ) );
+		$max = (int) $max;
+		if ( $max <= 0 || ! is_scalar( $message ) ) {
+			return '';
+		}
+		$message = preg_replace(
+			'/[\x00-\x1F\x7F]|[\x{0080}-\x{009F}\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2064}\x{2066}-\x{2069}\x{FEFF}]/u',
+			'',
+			(string) $message
+		);
+		$message = is_string( $message ) ? $message : '';
+		$message = trim( sanitize_text_field( $message ) );
 		if ( $this->text_length( $message ) > $max ) {
 			$message = function_exists( 'mb_substr' ) ? mb_substr( $message, 0, $max, 'UTF-8' ) : substr( $message, 0, $max );
 		}
 		return $message;
+	}
+
+	/**
+	 * Sanitize an API or internal error code for safe meta/note storage.
+	 *
+	 * @param mixed $code Error code.
+	 * @return string
+	 */
+	protected function sanitize_error_code( $code ) {
+		if ( ! is_scalar( $code ) ) {
+			return '';
+		}
+		$clean = preg_replace( '/[^A-Za-z0-9_.:-]/', '', trim( (string) $code ) );
+		$clean = is_string( $clean ) ? $clean : '';
+		return substr( $clean, 0, 64 );
 	}
 
 	/**
@@ -206,7 +247,7 @@ class Breaktopup_Order {
 	}
 
 	/**
-	 * Whether the WooCommerce order is in a paid/processable status.
+	 * Whether the WooCommerce order is in a paid/processable status and not fully refunded.
 	 *
 	 * @param WC_Order $order Order.
 	 * @return bool
@@ -215,7 +256,57 @@ class Breaktopup_Order {
 		if ( ! is_object( $order ) || ! method_exists( $order, 'get_status' ) ) {
 			return false;
 		}
-		return in_array( (string) $order->get_status(), array( 'processing', 'completed' ), true );
+		if ( ! in_array( (string) $order->get_status(), array( 'processing', 'completed' ), true ) ) {
+			return false;
+		}
+		$date_paid = method_exists( $order, 'get_date_paid' ) ? $order->get_date_paid() : null;
+		if ( empty( $date_paid ) ) {
+			$gateway          = method_exists( $order, 'get_payment_method' ) ? (string) $order->get_payment_method() : '';
+			$allowed_gateways = function_exists( 'apply_filters' )
+				? (array) apply_filters( 'breaktopup_allow_unpaid_gateway', array(), $order )
+				: array();
+			if ( '' === $gateway || ! in_array( $gateway, $allowed_gateways, true ) ) {
+				return false;
+			}
+		}
+		$total          = method_exists( $order, 'get_total' ) ? (float) $order->get_total() : 0.0;
+		$total_refunded = method_exists( $order, 'get_total_refunded' ) ? (float) $order->get_total_refunded() : 0.0;
+		if ( $total > 0.0 && $total_refunded >= $total - 0.00001 ) {
+			return false;
+		}
+		if ( $total <= 0.0 && $total_refunded > 0.0 ) {
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Whether an order item has been fully refunded.
+	 *
+	 * @param WC_Order      $order Order.
+	 * @param WC_Order_Item $item  Item.
+	 * @return bool
+	 */
+	protected function item_is_fully_refunded( $order, $item ) {
+		if ( ! is_object( $order ) || ! is_object( $item ) ) {
+			return false;
+		}
+		$item_id = (int) $item->get_id();
+		$qty     = max( 1, (int) $item->get_quantity() );
+		if ( method_exists( $order, 'get_qty_refunded_for_item' ) ) {
+			$refunded_qty = abs( (int) $order->get_qty_refunded_for_item( $item_id ) );
+			if ( $refunded_qty >= $qty ) {
+				return true;
+			}
+		}
+		if ( method_exists( $order, 'get_total_refunded_for_item' ) && method_exists( $item, 'get_total' ) ) {
+			$line_total    = (float) $item->get_total();
+			$refunded_amt  = (float) $order->get_total_refunded_for_item( $item_id );
+			if ( $line_total > 0.0 && $refunded_amt >= $line_total - 0.00001 ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -324,7 +415,7 @@ class Breaktopup_Order {
 	 */
 	protected function set_item_error_state( $item, $status, $code, $message, $http_status = 0 ) {
 		$item->update_meta_data( '_bt_status', (string) $status );
-		$item->update_meta_data( '_bt_last_error_code', (string) $code );
+		$item->update_meta_data( '_bt_last_error_code', $this->sanitize_error_code( $code ) );
 		$item->update_meta_data( '_bt_last_error_message', $this->sanitize_message( $message ) );
 		$item->update_meta_data( '_bt_last_http_status', (int) $http_status );
 		$item->update_meta_data( '_bt_last_checked_at', gmdate( 'c' ) );
@@ -365,11 +456,11 @@ class Breaktopup_Order {
 	// ==================================================================
 
 	/**
-	 * Acquire a lock atomically. Returns true if inserted or stole an expired lock.
+	 * Acquire a lock atomically. Returns the lock ownership token string ("{expiry}:{token}") or false on failure.
 	 *
 	 * @param string $name Full option name (breaktopup_lock_...).
 	 * @param int    $ttl  Lock TTL seconds.
-	 * @return bool
+	 * @return string|false
 	 */
 	public function acquire_lock( $name, $ttl = 1800 ) {
 		$name = is_string( $name ) ? trim( $name ) : '';
@@ -385,19 +476,27 @@ class Breaktopup_Order {
 		$ttl    = max( 1, (int) $ttl );
 		$now    = time();
 		$expiry = (string) ( $now + $ttl );
-		$prev   = $wpdb->suppress_errors( true );
+		try {
+			$rand = bin2hex( random_bytes( 16 ) );
+		} catch ( \Throwable $e ) {
+			$rand = function_exists( 'wp_generate_password' )
+				? md5( wp_generate_password( 32, true, true ) . microtime( true ) )
+				: md5( uniqid( (string) mt_rand(), true ) );
+		}
+		$lock_token = $expiry . ':' . $rand;
+		$prev       = $wpdb->suppress_errors( true );
 
 		try {
 			$inserted = $wpdb->query(
 				$wpdb->prepare(
 					"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
 					$name,
-					$expiry
+					$lock_token
 				)
 			);
 			if ( (int) $inserted > 0 ) {
 				$wpdb->suppress_errors( $prev );
-				return true;
+				return $lock_token;
 			}
 
 			for ( $attempt = 0; $attempt < 2; $attempt++ ) {
@@ -413,17 +512,19 @@ class Breaktopup_Order {
 						$wpdb->prepare(
 							"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
 							$name,
-							$expiry
+							$lock_token
 						)
 					);
 					if ( (int) $inserted > 0 ) {
 						$wpdb->suppress_errors( $prev );
-						return true;
+						return $lock_token;
 					}
 					continue;
 				}
 
-				if ( (int) $current > $now ) {
+				$parts          = explode( ':', (string) $current, 2 );
+				$current_expiry = (int) $parts[0];
+				if ( $current_expiry > $now ) {
 					$wpdb->suppress_errors( $prev );
 					return false;
 				}
@@ -431,14 +532,14 @@ class Breaktopup_Order {
 				$updated = $wpdb->query(
 					$wpdb->prepare(
 						"UPDATE {$wpdb->options} SET option_value = %s, autoload = 'no' WHERE option_name = %s AND option_value = %s",
-						$expiry,
+						$lock_token,
 						$name,
 						(string) $current
 					)
 				);
 				if ( (int) $updated > 0 ) {
 					$wpdb->suppress_errors( $prev );
-					return true;
+					return $lock_token;
 				}
 			}
 		} catch ( \Throwable $e ) {
@@ -450,13 +551,14 @@ class Breaktopup_Order {
 	}
 
 	/**
-	 * Release a lock option.
+	 * Release a lock option conditionally using its ownership token.
 	 *
-	 * @param string $name Full option name.
+	 * @param string      $name  Full option name.
+	 * @param string|null $token Ownership token returned by acquire_lock().
 	 * @return bool
 	 */
-	public function release_lock( $name ) {
-		$name = is_string( $name ) ? trim( $name ) : '';
+	public function release_lock( $name, $token = null ) {
+		$name = is_string( $name ) ? substr( trim( $name ), 0, 191 ) : '';
 		if ( '' === $name ) {
 			return false;
 		}
@@ -464,8 +566,19 @@ class Breaktopup_Order {
 		if ( ! $wpdb || ! is_object( $wpdb ) || empty( $wpdb->options ) ) {
 			return false;
 		}
-		$prev    = $wpdb->suppress_errors( true );
-		$deleted = $wpdb->delete( $wpdb->options, array( 'option_name' => $name ), array( '%s' ) );
+		$prev = $wpdb->suppress_errors( true );
+		if ( is_string( $token ) && '' !== $token ) {
+			$deleted = $wpdb->delete(
+				$wpdb->options,
+				array(
+					'option_name'  => $name,
+					'option_value' => $token,
+				),
+				array( '%s', '%s' )
+			);
+		} else {
+			$deleted = $wpdb->delete( $wpdb->options, array( 'option_name' => $name ), array( '%s' ) );
+		}
 		$wpdb->suppress_errors( $prev );
 		return (int) $deleted > 0;
 	}
@@ -477,8 +590,35 @@ class Breaktopup_Order {
 	 * @param int $item_id  Item ID.
 	 * @return string
 	 */
-	protected function item_lock_name( $order_id, $item_id ) {
+	public function item_lock_name( $order_id, $item_id ) {
 		return 'breaktopup_lock_item_' . absint( $order_id ) . '_' . absint( $item_id );
+	}
+
+	/**
+	 * Apply a BreakTopup remote order object under the item lock.
+	 *
+	 * @param int    $order_id     WooCommerce order ID.
+	 * @param int    $item_id      WooCommerce order item ID.
+	 * @param array  $remote_order BreakTopup order object.
+	 * @param string $source       submit|poll|webhook|manual.
+	 * @return bool
+	 */
+	public function apply_remote_order_locked( $order_id, $item_id, $remote_order, $source = 'webhook' ) {
+		$order_id = absint( $order_id );
+		$item_id  = absint( $item_id );
+		if ( ! $order_id || ! $item_id || ! is_array( $remote_order ) ) {
+			return false;
+		}
+		$lock       = $this->item_lock_name( $order_id, $item_id );
+		$lock_token = $this->acquire_lock( $lock, self::LOCK_TTL );
+		if ( false === $lock_token ) {
+			return false;
+		}
+		try {
+			return $this->apply_remote_order( $order_id, $item_id, $remote_order, $source );
+		} finally {
+			$this->release_lock( $lock, $lock_token );
+		}
 	}
 
 	/**
@@ -657,15 +797,17 @@ class Breaktopup_Order {
 	/**
 	 * Schedule an internal resend retry (429/503-with-code). Called from the running action.
 	 *
-	 * @param int $order_id Order ID.
-	 * @param int $item_id  Item ID.
-	 * @param int $delay    Delay seconds.
+	 * @param int    $order_id Order ID.
+	 * @param int    $item_id  Item ID.
+	 * @param int    $delay    Delay seconds.
+	 * @param string $context  Preserved submission context.
 	 * @return bool
 	 */
-	protected function schedule_submit_retry( $order_id, $item_id, $delay ) {
+	protected function schedule_submit_retry( $order_id, $item_id, $delay, $context = 'auto' ) {
+		$context = in_array( (string) $context, array( 'auto', 'retry', 'approve', 'submit', 'recover' ), true ) ? (string) $context : 'auto';
 		return $this->schedule_async(
 			'breaktopup_submit_item',
-			array( (int) $order_id, (int) $item_id, 'auto' ),
+			array( (int) $order_id, (int) $item_id, $context ),
 			time() + max( 5, (int) $delay ),
 			false
 		);
@@ -775,6 +917,10 @@ class Breaktopup_Order {
 				$status = 'not_submitted';
 			}
 
+			if ( $this->item_is_fully_refunded( $order, $item ) ) {
+				continue;
+			}
+
 			if ( ! in_array( $status, array( 'not_submitted', 'queued' ), true ) ) {
 				continue;
 			}
@@ -825,7 +971,7 @@ class Breaktopup_Order {
 	}
 
 	/**
-	 * Admin note when a WooCommerce order is refunded/cancelled after submission.
+	 * Admin note and unscheduling when a WooCommerce order is refunded/cancelled.
 	 *
 	 * @param int           $order_id Order ID.
 	 * @param WC_Order|null $order    Order.
@@ -833,15 +979,19 @@ class Breaktopup_Order {
 	public function on_refunded_order( $order_id, $order = null ) {
 		$order_id = absint( $order_id );
 		$order    = ( is_object( $order ) && method_exists( $order, 'get_items' ) ) ? $order : wc_get_order( $order_id );
-		if ( ! $order || 'yes' === (string) $order->get_meta( '_bt_refund_note_added', true ) ) {
+		if ( ! $order ) {
 			return;
 		}
+		$order_id = (int) $order->get_id();
 
 		$has_remote_activity = false;
 		$submitted_orderid   = '';
-		foreach ( $order->get_items() as $item ) {
+		foreach ( $order->get_items() as $item_id => $item ) {
 			if ( ! is_object( $item ) || ! method_exists( $item, 'get_meta' ) ) {
 				continue;
+			}
+			if ( $this->item_is_bt( $item ) ) {
+				$this->unschedule_submit_actions( $order_id, (int) $item_id );
 			}
 			$status  = trim( (string) $item->get_meta( '_bt_status', true ) );
 			$orderid = trim( (string) $item->get_meta( '_bt_orderid', true ) );
@@ -861,7 +1011,7 @@ class Breaktopup_Order {
 			}
 		}
 
-		if ( ! $has_remote_activity ) {
+		if ( 'yes' === (string) $order->get_meta( '_bt_refund_note_added', true ) || ! $has_remote_activity ) {
 			return;
 		}
 
@@ -881,41 +1031,84 @@ class Breaktopup_Order {
 	// ==================================================================
 
 	/**
-	 * Base partner orderid: BT-{order_id}-{item_id} sanitized to [A-Za-z0-9_-], max 64.
+	 * Persistent random 8-hex-char per-site prefix for partnerOrderId uniqueness across stores.
+	 *
+	 * @return string
+	 */
+	protected function site_order_prefix() {
+		$prefix = get_option( 'breaktopup_site_order_prefix', '' );
+		$prefix = is_scalar( $prefix ) ? strtolower( trim( (string) $prefix ) ) : '';
+		if ( 1 === preg_match( '/^[a-f0-9]{8}$/', $prefix ) ) {
+			return $prefix;
+		}
+		try {
+			$prefix = bin2hex( random_bytes( 4 ) );
+		} catch ( \Throwable $e ) {
+			$prefix = substr( md5( ( function_exists( 'home_url' ) ? home_url() : '' ) . microtime( true ) . uniqid( '', true ) ), 0, 8 );
+		}
+		if ( function_exists( 'add_option' ) ) {
+			add_option( 'breaktopup_site_order_prefix', $prefix, '', 'no' );
+			$stored = get_option( 'breaktopup_site_order_prefix', '' );
+			$stored = is_scalar( $stored ) ? strtolower( trim( (string) $stored ) ) : '';
+			if ( 1 === preg_match( '/^[a-f0-9]{8}$/', $stored ) ) {
+				return $stored;
+			}
+		}
+		update_option( 'breaktopup_site_order_prefix', $prefix, false );
+		return $prefix;
+	}
+
+	/**
+	 * Base partner orderid: BT-{site_token}-{order_id}-{item_id} sanitized to [A-Za-z0-9_-], max 64.
 	 *
 	 * @param int $order_id Order ID.
 	 * @param int $item_id  Item ID.
 	 * @return string
 	 */
 	protected function generate_orderid( $order_id, $item_id ) {
-		$raw   = 'BT-' . absint( $order_id ) . '-' . absint( $item_id );
-		$clean = preg_replace( '/[^A-Za-z0-9_-]/', '', $raw );
-		$clean = is_string( $clean ) ? $clean : '';
+		$site_token = $this->site_order_prefix();
+		$raw        = 'BT-' . $site_token . '-' . absint( $order_id ) . '-' . absint( $item_id );
+		$clean      = preg_replace( '/[^A-Za-z0-9_-]/', '', $raw );
+		$clean      = is_string( $clean ) ? $clean : '';
 		if ( '' === $clean ) {
-			$clean = 'BT-' . absint( $order_id ) . '-' . absint( $item_id );
+			$clean = 'BT-' . $site_token . '-' . absint( $order_id ) . '-' . absint( $item_id );
 		}
 		return substr( $clean, 0, 64 );
 	}
 
 	/**
-	 * New orderid for a definitively failed/consumed prior orderid: append -R{unix} within 64 chars.
+	 * New orderid for a definitively failed/consumed prior orderid:
+	 * keeps immutable base BT-{site_token}-{order_id}-{item_id} and appends -R{seq}-{rand4}.
 	 *
-	 * @param string $orderid Existing orderid.
+	 * @param string             $orderid  Existing orderid.
+	 * @param int                $order_id Order ID.
+	 * @param int                $item_id  Item ID.
+	 * @param WC_Order_Item|null $item     Order item (to track _bt_orderid_seq).
 	 * @return string
 	 */
-	protected function rotate_orderid( $orderid ) {
+	protected function rotate_orderid( $orderid, $order_id = 0, $item_id = 0, $item = null ) {
 		$orderid = (string) $orderid;
-		$suffix  = '-R' . time();
-		$max     = 64 - strlen( $suffix );
-		if ( $max < 1 ) {
-			$max = 1;
+		$base    = ( $order_id > 0 && $item_id > 0 )
+			? $this->generate_orderid( $order_id, $item_id )
+			: preg_replace( '/-R[0-9]+(?:-[a-f0-9]+)?$/i', '', $orderid );
+		$base    = is_string( $base ) && '' !== $base ? $base : $orderid;
+
+		$seq = ( $item && is_object( $item ) && method_exists( $item, 'get_meta' ) )
+			? ( (int) $item->get_meta( '_bt_orderid_seq', true ) + 1 )
+			: 1;
+		if ( $item && is_object( $item ) && method_exists( $item, 'update_meta_data' ) ) {
+			$item->update_meta_data( '_bt_orderid_seq', $seq );
 		}
-		$candidate = substr( $orderid, 0, $max ) . $suffix;
-		if ( $candidate === $orderid ) {
-			$suffix    = '-R' . ( time() + 1 );
-			$max       = max( 1, 64 - strlen( $suffix ) );
-			$candidate = substr( $orderid, 0, $max ) . $suffix;
+
+		try {
+			$rand4 = bin2hex( random_bytes( 2 ) );
+		} catch ( \Throwable $e ) {
+			$rand4 = substr( md5( uniqid( (string) mt_rand(), true ) ), 0, 4 );
 		}
+
+		$suffix    = '-R' . $seq . '-' . $rand4;
+		$max       = max( 1, 64 - strlen( $suffix ) );
+		$candidate = substr( $base, 0, $max ) . $suffix;
 		return substr( $candidate, 0, 64 );
 	}
 
@@ -1084,7 +1277,7 @@ class Breaktopup_Order {
 	}
 
 	/**
-	 * Auto-complete a processing WooCommerce order when every BreakTopup item succeeded.
+	 * Auto-complete a processing WooCommerce order when every line item is a BreakTopup item with status success and zero refunds.
 	 *
 	 * @param WC_Order $order Order.
 	 */
@@ -1095,17 +1288,22 @@ class Breaktopup_Order {
 		if ( ! is_object( $order ) || ! method_exists( $order, 'get_status' ) || 'processing' !== (string) $order->get_status() ) {
 			return;
 		}
+		if ( method_exists( $order, 'get_total_refunded' ) && (float) $order->get_total_refunded() > 0.0 ) {
+			return;
+		}
+
+		$items = $order->get_items();
+		if ( empty( $items ) ) {
+			return;
+		}
 
 		$has_bt = false;
-		foreach ( $order->get_items() as $item ) {
+		foreach ( $items as $item ) {
 			if ( ! is_object( $item ) || ! method_exists( $item, 'get_meta' ) ) {
-				continue;
+				return;
 			}
-			$is_bt = ( '' !== trim( (string) $item->get_meta( '_bt_product_id', true ) ) )
-				|| ( '' !== trim( (string) $item->get_meta( '_bt_orderid', true ) ) )
-				|| ( '' !== trim( (string) $item->get_meta( '_bt_status', true ) ) );
-			if ( ! $is_bt ) {
-				continue;
+			if ( ! $this->item_is_bt( $item ) ) {
+				return;
 			}
 			$has_bt = true;
 			if ( 'success' !== trim( (string) $item->get_meta( '_bt_status', true ) ) ) {
@@ -1176,20 +1374,22 @@ class Breaktopup_Order {
 			return false;
 		}
 
-		$item_lock = $this->item_lock_name( $order_id, $item_id );
-		if ( ! $this->acquire_lock( $item_lock, self::LOCK_TTL ) ) {
+		$item_lock       = $this->item_lock_name( $order_id, $item_id );
+		$item_lock_token = $this->acquire_lock( $item_lock, self::LOCK_TTL );
+		if ( false === $item_lock_token ) {
 			$this->log( 'info', 'BreakTopup item lock busy; submission skipped.', array( 'order_id' => $order_id, 'item_id' => $item_id ) );
 			return false;
 		}
 
-		$orderid_lock = '';
+		$orderid_lock       = '';
+		$orderid_lock_token = false;
 		try {
 			$order = wc_get_order( $order_id );
 			if ( ! $order || ! $this->order_is_paid( $order ) ) {
 				return false;
 			}
 			$item = $this->get_order_item( $order, $item_id );
-			if ( ! $item ) {
+			if ( ! $item || $this->item_is_fully_refunded( $order, $item ) ) {
 				return false;
 			}
 
@@ -1199,51 +1399,70 @@ class Breaktopup_Order {
 				return false;
 			}
 
-			// 1) Resolve/persist orderid BEFORE any remote call.
-			$orderid      = trim( (string) $item->get_meta( '_bt_orderid', true ) );
-			$is_new_id    = false;
-			if ( '' === $orderid ) {
-				$orderid   = $this->generate_orderid( $order_id, $item_id );
-				$is_new_id = true;
-				$item->update_meta_data( '_bt_orderid', $orderid );
-				$item->save_meta_data();
+			if ( 'recover' === $context ) {
+				$recover_count = (int) $item->get_meta( '_bt_recover_count', true );
+				if ( $recover_count >= self::MAX_RECOVER_ATTEMPTS ) {
+					$this->set_item_error_state(
+						$item,
+						'unknown_needs_review',
+						'recover_exhausted',
+						sprintf( 'Automatic recovery exhausted after %d attempts; manual verification required.', $recover_count ),
+						0
+					);
+					$this->add_note(
+						$order,
+						sprintf(
+							'BreakTopup item "%s" reached %d recovery attempts and was escalated to unknown_needs_review. Verify in BreakTopup dashboard before any manual action.',
+							$item->get_name(),
+							$recover_count
+						)
+					);
+					return true;
+				}
 			}
 
-			// Rotate only for definitively closed/consumed orderids (failed, or 402 consumed).
-			$rotate = false;
-			if ( in_array( $context, array( 'retry', 'submit' ), true ) ) {
+			// 1) Resolve target orderid and acquire orderid lock BEFORE persisting rotated ID or clearing remote meta.
+			$existing_orderid = trim( (string) $item->get_meta( '_bt_orderid', true ) );
+			$is_new_id        = false;
+			$rotate           = false;
+			$target_orderid   = $existing_orderid;
+
+			if ( '' === $existing_orderid ) {
+				$target_orderid = $this->generate_orderid( $order_id, $item_id );
+				$is_new_id      = true;
+			} elseif ( in_array( $context, array( 'retry', 'submit' ), true ) ) {
 				$last_code = trim( (string) $item->get_meta( '_bt_last_error_code', true ) );
 				if ( 'failed' === $status || ( 'awaiting_balance' === $status && 'insufficient_balance' === $last_code ) ) {
-					$rotate = true;
+					$target_orderid = $this->rotate_orderid( $existing_orderid, $order_id, $item_id, $item );
+					if ( $target_orderid !== $existing_orderid ) {
+						$rotate    = true;
+						$is_new_id = true;
+					}
 				}
-			}
-			if ( $rotate && ! $is_new_id ) {
-				$new_orderid = $this->rotate_orderid( $orderid );
-				if ( $new_orderid !== $orderid ) {
-					$orderid   = $new_orderid;
-					$is_new_id = true;
-					$item->update_meta_data( '_bt_orderid', $orderid );
-					$this->clear_remote_meta( $item );
-					$item->save_meta_data();
-				}
-			} elseif ( $is_new_id ) {
-				$this->clear_remote_meta( $item );
-				$item->save_meta_data();
 			}
 
-			// 2) Acquire the orderid lock (persisted orderid first), then re-check state under both locks.
-			$orderid_lock = $this->orderid_lock_name( $orderid );
-			if ( ! $this->acquire_lock( $orderid_lock, self::LOCK_TTL ) ) {
-				$this->log( 'info', 'BreakTopup orderid lock busy; submission skipped.', array( 'order_id' => $order_id, 'item_id' => $item_id, 'orderid' => $orderid ) );
+			$orderid_lock       = $this->orderid_lock_name( $target_orderid );
+			$orderid_lock_token = $this->acquire_lock( $orderid_lock, self::LOCK_TTL );
+			if ( false === $orderid_lock_token ) {
+				$this->log( 'info', 'BreakTopup orderid lock busy; submission skipped.', array( 'order_id' => $order_id, 'item_id' => $item_id, 'orderid' => $target_orderid ) );
 				$orderid_lock = '';
 				return false;
 			}
 
+			$orderid = $target_orderid;
+			if ( $rotate || $is_new_id ) {
+				$item->update_meta_data( '_bt_orderid', $orderid );
+				$this->clear_remote_meta( $item );
+				$item->save_meta_data();
+			}
+
+			// 2) Re-check state under both locks.
 			$item            = $this->get_order_item( $order, $item_id );
 			$recheck_status  = $item ? $this->item_status( $item ) : '';
 			$recheck_orderid = $item ? trim( (string) $item->get_meta( '_bt_orderid', true ) ) : '';
 			if (
 				! $item
+				|| $this->item_is_fully_refunded( $order, $item )
 				|| ! in_array( $recheck_status, $this->allowed_statuses_for_context( $context ), true )
 				|| $recheck_orderid !== $orderid
 			) {
@@ -1276,20 +1495,6 @@ class Breaktopup_Order {
 			$item->update_meta_data( '_bt_pack_id', $pack_id );
 			if ( '' !== $product_name ) {
 				$item->update_meta_data( '_bt_product_name', $product_name );
-			}
-
-			// Backfill missing IDs back onto the mapped WooCommerce product/variation when possible.
-			$wc_target_id = (int) $item->get_variation_id() > 0 ? (int) $item->get_variation_id() : (int) $item->get_product_id();
-			if ( $wc_target_id > 0 && '' !== $bt_product_id ) {
-				if ( '' === trim( (string) get_post_meta( $wc_target_id, '_bt_product_id', true ) ) ) {
-					update_post_meta( $wc_target_id, '_bt_product_id', $bt_product_id );
-				}
-				if ( '' !== $pack_id && '' === trim( (string) get_post_meta( $wc_target_id, '_bt_pack_id', true ) ) ) {
-					update_post_meta( $wc_target_id, '_bt_pack_id', $pack_id );
-				}
-				if ( '' !== $game_id && '' === trim( (string) get_post_meta( $wc_target_id, '_bt_game_id', true ) ) ) {
-					update_post_meta( $wc_target_id, '_bt_game_id', $game_id );
-				}
 			}
 
 			// 4) Validate references, quantity and required player fields.
@@ -1357,6 +1562,10 @@ class Breaktopup_Order {
 					$this->mark_item_failed( $order, $item, 'validation_failed', 'Zone ID / Server is required for this product.', 0 );
 					return true;
 				}
+				if ( $this->has_invisible_chars( $zoneid ) ) {
+					$this->mark_item_failed( $order, $item, 'validation_failed', 'Zone ID / Server contains invisible characters.', 0 );
+					return true;
+				}
 				if ( ! empty( $mapping['servers'] ) && is_array( $mapping['servers'] ) ) {
 					$allowed_servers = array();
 					foreach ( $mapping['servers'] as $srv ) {
@@ -1379,10 +1588,18 @@ class Breaktopup_Order {
 					$this->mark_item_failed( $order, $item, 'validation_failed', 'Character name must be 60 characters or fewer.', 0 );
 					return true;
 				}
+				if ( $this->has_invisible_chars( $charname ) ) {
+					$this->mark_item_failed( $order, $item, 'validation_failed', 'Character name contains invisible characters.', 0 );
+					return true;
+				}
 			}
 			if ( $req_player_email ) {
 				if ( '' === $player_email ) {
 					$this->mark_item_failed( $order, $item, 'validation_failed', 'Player email is required for this product.', 0 );
+					return true;
+				}
+				if ( $this->has_invisible_chars( $player_email ) ) {
+					$this->mark_item_failed( $order, $item, 'validation_failed', 'Player email contains invisible characters.', 0 );
 					return true;
 				}
 				if ( ! is_email( $player_email ) ) {
@@ -1392,14 +1609,15 @@ class Breaktopup_Order {
 			}
 
 			// 5) Resolve per-one USD cost; expectedPrice is ALWAYS USD cost for one.
-			$cost = round( max( 0.0, (float) $item->get_meta( '_bt_cost_usd', true ) ), 4 );
-			if ( $cost <= 0 && ! empty( $mapping['cost_usd'] ) ) {
+			$raw_cost = $item->get_meta( '_bt_cost_usd', true );
+			$cost     = ( is_numeric( $raw_cost ) && is_finite( (float) $raw_cost ) ) ? round( max( 0.0, (float) $raw_cost ), 4 ) : 0.0;
+			if ( $cost <= 0 && ! empty( $mapping['cost_usd'] ) && is_numeric( $mapping['cost_usd'] ) && is_finite( (float) $mapping['cost_usd'] ) ) {
 				$cost = round( max( 0.0, (float) $mapping['cost_usd'] ), 4 );
 			}
 			if ( $cost <= 0 ) {
 				$cost = $this->refresh_cost_from_api( $bt_product_id, $game_id, $pack_id );
 			}
-			if ( $cost <= 0 ) {
+			if ( ! is_finite( $cost ) || $cost <= 0 ) {
 				$this->mark_item_failed(
 					$order,
 					$item,
@@ -1410,6 +1628,9 @@ class Breaktopup_Order {
 				return true;
 			}
 			$expected_price = round( $cost, 4 );
+			if ( '' === trim( (string) $item->get_meta( '_bt_original_cost_usd', true ) ) ) {
+				$item->update_meta_data( '_bt_original_cost_usd', $expected_price );
+			}
 
 			// 6) Soft wallet balance guard BEFORE recording attempt/submitted_at. Guard never consumes orderid; POST 402 remains source of truth.
 			if ( $this->is_truthy( $this->setting( 'enable_balance_guard', true ) ) ) {
@@ -1452,19 +1673,34 @@ class Breaktopup_Order {
 				}
 			}
 
-			// Respect global HTTP 429 cooldown before mutating POST /order.
+			// Respect global HTTP 429 cooldown for orders before mutating POST /order.
 			if ( class_exists( 'Breaktopup_API' ) && method_exists( 'Breaktopup_API', 'get_rate_limit_cooldown_remaining' ) ) {
-				$cooldown = Breaktopup_API::get_rate_limit_cooldown_remaining();
+				$cooldown = Breaktopup_API::get_rate_limit_cooldown_remaining( 'orders' );
 				if ( $cooldown > 0 ) {
-					$delay = max( 5, $cooldown );
-					$this->set_item_error_state( $item, 'queued', 'rate_limited_cooldown', sprintf( 'BreakTopup global rate-limit cooldown active; retrying in %ds.', $delay ), 429 );
-					$this->schedule_submit_retry( $order_id, $item_id, $delay );
+					$defers = (int) $item->get_meta( '_bt_cooldown_defers', true ) + 1;
+					$item->update_meta_data( '_bt_cooldown_defers', $defers );
+					if ( $defers > self::MAX_COOLDOWN_DEFERS ) {
+						if ( 'recover' === $context ) {
+							$this->set_item_error_state( $item, 'unknown_needs_review', 'rate_limit_exhausted', 'Exceeded maximum 429 cooldown deferrals during recovery; manual verification required.', 429 );
+						} else {
+							$this->mark_item_failed( $order, $item, 'rate_limit_exhausted', 'Exceeded maximum 429 cooldown deferrals; click Retry to try again.', 429 );
+						}
+						return true;
+					}
+					$delay       = max( 5, $cooldown );
+					$next_status = ( 'recover' === $context ) ? 'unknown' : 'queued';
+					$this->set_item_error_state( $item, $next_status, 'rate_limited_cooldown', sprintf( 'BreakTopup orders rate-limit cooldown active; retrying in %ds (%d/%d).', $delay, $defers, self::MAX_COOLDOWN_DEFERS ), 429 );
+					$this->schedule_submit_retry( $order_id, $item_id, $delay, $context );
 					return true;
 				}
 			}
 
 			// 7) Save submitting + attempt state BEFORE any remote mutation call.
 			$attempts = (int) $item->get_meta( '_bt_attempt_count', true ) + 1;
+			$item->update_meta_data( '_bt_cooldown_defers', 0 );
+			if ( 'recover' === $context ) {
+				$item->update_meta_data( '_bt_recover_count', (int) $item->get_meta( '_bt_recover_count', true ) + 1 );
+			}
 			$item->update_meta_data( '_bt_cost_usd', $cost );
 			$item->update_meta_data( '_bt_expected_price', $expected_price );
 			$item->update_meta_data( '_bt_status', 'submitting' );
@@ -1558,10 +1794,10 @@ class Breaktopup_Order {
 			}
 			return false;
 		} finally {
-			if ( '' !== $orderid_lock ) {
-				$this->release_lock( $orderid_lock );
+			if ( '' !== $orderid_lock && false !== $orderid_lock_token ) {
+				$this->release_lock( $orderid_lock, $orderid_lock_token );
 			}
-			$this->release_lock( $item_lock );
+			$this->release_lock( $item_lock, $item_lock_token );
 		}
 	}
 
@@ -1583,7 +1819,7 @@ class Breaktopup_Order {
 		$item_id  = (int) $item->get_id();
 		$status   = isset( $result['status'] ) ? (int) $result['status'] : 0;
 		$ok       = ! empty( $result['ok'] );
-		$code     = ( isset( $result['code'] ) && is_scalar( $result['code'] ) ) ? trim( (string) $result['code'] ) : '';
+		$code     = ( isset( $result['code'] ) && is_scalar( $result['code'] ) ) ? $this->sanitize_error_code( (string) $result['code'] ) : '';
 		$message  = ( isset( $result['message'] ) && is_scalar( $result['message'] ) ) ? trim( (string) $result['message'] ) : '';
 		$remote   = ( isset( $result['data'] ) && is_array( $result['data'] ) && isset( $result['data']['order'] ) && is_array( $result['data']['order'] ) )
 			? $result['data']['order']
@@ -1697,7 +1933,7 @@ class Breaktopup_Order {
 					$orderid
 				)
 			);
-			$this->schedule_submit_retry( $order_id, $item_id, $delay );
+			$this->schedule_submit_retry( $order_id, $item_id, $delay, $context );
 			$this->log(
 				'warning',
 				'BreakTopup submission temporarily refused; queued for retry with same orderid.',
@@ -1823,6 +2059,15 @@ class Breaktopup_Order {
 		if ( $target <= 0 ) {
 			return;
 		}
+		$post_type = function_exists( 'get_post_type' ) ? get_post_type( $target ) : '';
+		if ( ! in_array( $post_type, array( 'product', 'product_variation' ), true ) ) {
+			return;
+		}
+		$item_bt_pid = trim( (string) $item->get_meta( '_bt_product_id', true ) );
+		$post_bt_pid = trim( (string) get_post_meta( $target, '_bt_product_id', true ) );
+		if ( '' === $item_bt_pid || '' === $post_bt_pid || 0 !== strcmp( $item_bt_pid, $post_bt_pid ) ) {
+			return;
+		}
 		$availability = 'out_of_stock' === $code ? 'out_of_stock' : 'delisted';
 		update_post_meta( $target, '_bt_availability', $availability );
 
@@ -1867,9 +2112,17 @@ class Breaktopup_Order {
 		$order_id = (int) $order->get_id();
 		$item_id  = (int) $item->get_id();
 
-		$old_cost = round( max( 0.0, (float) $expected_price ), 4 );
+		$old_cost = ( is_numeric( $expected_price ) && is_finite( (float) $expected_price ) ) ? round( max( 0.0, (float) $expected_price ), 4 ) : 0.0;
 		if ( $old_cost <= 0 ) {
-			$old_cost = round( max( 0.0, (float) $item->get_meta( '_bt_cost_usd', true ) ), 4 );
+			$raw_item_cost = $item->get_meta( '_bt_cost_usd', true );
+			$old_cost      = ( is_numeric( $raw_item_cost ) && is_finite( (float) $raw_item_cost ) ) ? round( max( 0.0, (float) $raw_item_cost ), 4 ) : 0.0;
+		}
+
+		$orig_raw  = $item->get_meta( '_bt_original_cost_usd', true );
+		$orig_cost = ( is_numeric( $orig_raw ) && is_finite( (float) $orig_raw ) ) ? round( max( 0.0, (float) $orig_raw ), 4 ) : 0.0;
+		if ( $orig_cost <= 0 && $old_cost > 0 ) {
+			$orig_cost = $old_cost;
+			$item->update_meta_data( '_bt_original_cost_usd', $orig_cost );
 		}
 
 		$bt_product_id = trim( (string) $item->get_meta( '_bt_product_id', true ) );
@@ -1880,7 +2133,7 @@ class Breaktopup_Order {
 
 		$item->update_meta_data( '_bt_old_cost_usd', $old_cost );
 
-		if ( $new_cost > 0 ) {
+		if ( is_finite( $new_cost ) && $new_cost > 0 ) {
 			$item->update_meta_data( '_bt_new_cost_usd', $new_cost );
 			$item->update_meta_data( '_bt_cost_usd', $new_cost );
 			$item->update_meta_data( '_bt_expected_price', $new_cost );
@@ -1891,7 +2144,7 @@ class Breaktopup_Order {
 				try {
 					$manual_lock = method_exists( $this->product(), 'is_manual_price' ) ? (bool) $this->product()->is_manual_price( $price_post_id ) : false;
 					$bdt         = $this->product()->update_price_from_cost( $price_post_id, $new_cost );
-					if ( is_numeric( $bdt ) ) {
+					if ( is_numeric( $bdt ) && is_finite( (float) $bdt ) ) {
 						$new_bdt = (float) $bdt;
 					}
 				} catch ( \Throwable $e ) {
@@ -1915,22 +2168,50 @@ class Breaktopup_Order {
 				$bdt_label = 'not recalculated (check USDT → BDT exchange rate)';
 			}
 
-			// Zero-review automation: auto-accept updated price and requeue same orderid when enabled and within cap.
-			$auto_approve    = $this->is_truthy( $this->setting( 'auto_approve_price_changes', true ) );
-			$max_inc_pct     = max( 0.0, (float) $this->setting( 'auto_approve_max_increase_pct', 0.0 ) );
+			// Guarded auto-approval: explicit opt-in, positive cap (or explicit filter), no manual lock, valid rate, cumulative % check, and net-paid margin check.
+			$auto_approve    = $this->is_truthy( $this->setting( 'auto_approve_price_changes', false ) );
+			$raw_cap         = $this->setting( 'auto_approve_max_increase_pct', 0.0 );
+			$max_inc_pct     = ( is_numeric( $raw_cap ) && is_finite( (float) $raw_cap ) ) ? max( 0.0, (float) $raw_cap ) : 0.0;
+			$allow_unlimited = function_exists( 'apply_filters' ) ? (bool) apply_filters( 'breaktopup_allow_unlimited_auto_reprice', false, $order, $item ) : false;
+			$raw_rate        = $this->setting( 'usdt_bdt_rate', 0.0 );
+			$rate            = ( is_numeric( $raw_rate ) && is_finite( (float) $raw_rate ) ) ? (float) $raw_rate : 0.0;
 			$reprice_count   = (int) $item->get_meta( '_bt_auto_reprice_count', true );
-			$within_cap      = true;
-			$pct_increase    = 0.0;
-			if ( $max_inc_pct > 0 && $old_cost > 0 && $new_cost > $old_cost ) {
-				$pct_increase = ( ( $new_cost - $old_cost ) / $old_cost ) * 100.0;
-				if ( $pct_increase > $max_inc_pct + 0.0001 ) {
-					$within_cap = false;
-				}
+
+			$quantity      = max( 1, (int) $item->get_quantity() );
+			$line_total    = method_exists( $item, 'get_total' ) ? (float) $item->get_total() : 0.0;
+			$item_refunded = method_exists( $order, 'get_total_refunded_for_item' ) ? (float) $order->get_total_refunded_for_item( $item_id ) : 0.0;
+			$net_paid_bdt  = max( 0.0, $line_total - $item_refunded );
+			$new_cost_bdt  = ( $rate > 0 ) ? ( $new_cost * $quantity * $rate ) : 0.0;
+
+			$base_cost    = $orig_cost > 0 ? $orig_cost : $old_cost;
+			$pct_increase = ( $base_cost > 0 && $new_cost > $base_cost ) ? ( ( $new_cost - $base_cost ) / $base_cost ) * 100.0 : 0.0;
+
+			$can_auto_approve = true;
+			$block_reason     = '';
+			if ( ! $auto_approve ) {
+				$can_auto_approve = false;
+			} elseif ( $manual_lock ) {
+				$can_auto_approve = false;
+				$block_reason     = ' (manual price lock active)';
+			} elseif ( $rate <= 0.0 ) {
+				$can_auto_approve = false;
+				$block_reason     = ' (USDT to BDT rate is not configured)';
+			} elseif ( $max_inc_pct <= 0.0 && ! $allow_unlimited ) {
+				$can_auto_approve = false;
+				$block_reason     = ' (auto-approve max increase % must be > 0)';
+			} elseif ( $max_inc_pct > 0.0 && $pct_increase > $max_inc_pct + 0.0001 ) {
+				$can_auto_approve = false;
+				$block_reason     = sprintf( ' (auto-approve cap %.1f%% exceeded: +%.1f%% vs original $%s)', $max_inc_pct, $pct_increase, $this->money( $base_cost ) );
+			} elseif ( $net_paid_bdt <= 0.0 || $new_cost_bdt > $net_paid_bdt + 0.01 ) {
+				$can_auto_approve = false;
+				$block_reason     = sprintf( ' (new cost %s exceeds net paid %s)', $this->bdt( $new_cost_bdt ), $this->bdt( $net_paid_bdt ) );
+			} elseif ( $reprice_count >= self::MAX_AUTO_REPRICE ) {
+				$can_auto_approve = false;
+				$block_reason     = sprintf( ' (max auto-reprice attempts %d reached)', self::MAX_AUTO_REPRICE );
 			}
 
-			if ( $auto_approve && $within_cap && $reprice_count < self::MAX_AUTO_REPRICE ) {
-				$item->update_meta_data( '_bt_auto_reprice_count', $reprice_count + 1 );
-				$item->update_meta_data( '_bt_status', 'queued' );
+			if ( $can_auto_approve ) {
+				$item->update_meta_data( '_bt_status', 'repriced_needs_review' );
 				$item->update_meta_data( '_bt_review_reason', 'price_changed_auto_approved' );
 				$item->update_meta_data( '_bt_review_resolved', 'auto_approved' );
 				$item->update_meta_data( '_bt_last_error_code', 'price_changed_auto_approved' );
@@ -1951,6 +2232,8 @@ class Breaktopup_Order {
 
 				$scheduled = $this->schedule_submit( $order_id, $item_id, 'approve', 0 );
 				if ( 'scheduled' === $scheduled || 'exists' === $scheduled ) {
+					$item->update_meta_data( '_bt_auto_reprice_count', $reprice_count + 1 );
+					$item->save_meta_data();
 					$this->add_note(
 						$order,
 						sprintf(
@@ -1979,9 +2262,7 @@ class Breaktopup_Order {
 				}
 			}
 
-			$cap_note = ( $auto_approve && ! $within_cap )
-				? sprintf( ' (auto-approve cap %.1f%% exceeded: +%.1f%%)', $max_inc_pct, $pct_increase )
-				: '';
+			$cap_note = $block_reason;
 
 			$msg  = sprintf(
 				'BreakTopup price changed: expected $%s per unit, latest price is $%s per unit. Selling price: %s%s. No order was placed; approve retry (same orderid) or mark failed.',
@@ -2084,10 +2365,10 @@ class Breaktopup_Order {
 
 		$partner        = ( isset( $remote_order['partnerOrderId'] ) && is_scalar( $remote_order['partnerOrderId'] ) ) ? trim( (string) $remote_order['partnerOrderId'] ) : '';
 		$stored_orderid = trim( (string) $item->get_meta( '_bt_orderid', true ) );
-		if ( '' !== $partner && '' !== $stored_orderid && $partner !== $stored_orderid ) {
+		if ( '' !== $stored_orderid && ( '' === $partner || 0 !== strcmp( $partner, $stored_orderid ) ) ) {
 			$this->log(
 				'info',
-				'BreakTopup remote update ignored: partnerOrderId does not match item orderid.',
+				'BreakTopup remote update ignored: partnerOrderId missing or does not match item orderid.',
 				array(
 					'order_id' => $order_id,
 					'item_id'  => $item_id,
@@ -2096,29 +2377,58 @@ class Breaktopup_Order {
 			return false;
 		}
 		if ( '' === $stored_orderid && '' !== $partner ) {
-			$stored_orderid = $partner;
+			$stored_orderid = substr( $partner, 0, 64 );
 			$item->update_meta_data( '_bt_orderid', $stored_orderid );
 		}
 
-		$updated_raw        = ( isset( $remote_order['updatedAt'] ) && is_scalar( $remote_order['updatedAt'] ) ) ? trim( (string) $remote_order['updatedAt'] ) : '';
+		$updated_raw        = ( isset( $remote_order['updatedAt'] ) && is_scalar( $remote_order['updatedAt'] ) ) ? substr( trim( (string) $remote_order['updatedAt'] ), 0, 64 ) : '';
 		$stored_updated_raw = trim( (string) $item->get_meta( '_bt_updated_at_remote', true ) );
-		$effective_updated  = '' !== $updated_raw ? $updated_raw : ( '' !== $stored_updated_raw ? $stored_updated_raw : gmdate( 'c' ) );
-		$parse_micros       = static function ( $raw ) {
-			if ( '' === $raw ) {
+		$parse_utc_dt       = static function ( $raw ) {
+			if ( ! is_string( $raw ) || '' === $raw ) {
+				return false;
+			}
+			if ( 1 !== preg_match( '/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/', $raw ) ) {
 				return false;
 			}
 			try {
-				$dt = new \DateTimeImmutable( $raw );
-				return (float) $dt->format( 'U.u' );
+				$dt = new \DateTimeImmutable( $raw, new \DateTimeZone( 'UTC' ) );
+				if ( $dt->getTimestamp() > time() + 300 ) {
+					return false;
+				}
+				return $dt;
 			} catch ( \Throwable $e ) {
-				$ts = strtotime( $raw );
-				return false === $ts ? false : (float) $ts;
+				return false;
 			}
 		};
-		$incoming_ts = $parse_micros( $updated_raw );
-		$stored_ts   = $parse_micros( $stored_updated_raw );
 
-		if ( false !== $incoming_ts && false !== $stored_ts && $incoming_ts < $stored_ts ) {
+		$incoming_dt = $parse_utc_dt( $updated_raw );
+		$stored_dt   = $parse_utc_dt( $stored_updated_raw );
+
+		if ( '' !== $updated_raw && false === $incoming_dt ) {
+			$this->log(
+				'warning',
+				'BreakTopup remote update ignored: invalid or far-future updatedAt.',
+				array(
+					'order_id' => $order_id,
+					'item_id'  => $item_id,
+					'source'   => (string) $source,
+				)
+			);
+			return false;
+		}
+		if ( '' !== $stored_updated_raw && false === $incoming_dt ) {
+			$this->log(
+				'info',
+				'BreakTopup remote update ignored: missing updatedAt after initial remote timestamp.',
+				array(
+					'order_id' => $order_id,
+					'item_id'  => $item_id,
+					'source'   => (string) $source,
+				)
+			);
+			return false;
+		}
+		if ( false !== $incoming_dt && false !== $stored_dt && $incoming_dt < $stored_dt ) {
 			$this->log(
 				'info',
 				'BreakTopup stale update ignored (older updatedAt).',
@@ -2131,36 +2441,80 @@ class Breaktopup_Order {
 			);
 			return false;
 		}
+		$effective_updated = '' !== $updated_raw ? $updated_raw : ( '' !== $stored_updated_raw ? $stored_updated_raw : gmdate( 'c' ) );
 
 		$previous_status = $this->item_status( $item );
 		$first_remote    = ( '' === $stored_updated_raw );
 		$meaningful      = $first_remote || ( $previous_status !== $status );
 
-		$remote_id      = ( isset( $remote_order['id'] ) && is_scalar( $remote_order['id'] ) ) ? sanitize_text_field( (string) $remote_order['id'] ) : '';
-		$reference      = ( isset( $remote_order['reference'] ) && is_scalar( $remote_order['reference'] ) ) ? sanitize_text_field( (string) $remote_order['reference'] ) : '';
-		$amount         = ( isset( $remote_order['amount'] ) && is_numeric( $remote_order['amount'] ) ) ? round( (float) $remote_order['amount'], 4 ) : 0.0;
-		$refunded       = ( isset( $remote_order['refundedAmount'] ) && is_numeric( $remote_order['refundedAmount'] ) ) ? round( max( 0.0, (float) $remote_order['refundedAmount'] ), 4 ) : 0.0;
-		$username       = ( isset( $remote_order['username'] ) && is_scalar( $remote_order['username'] ) ) ? sanitize_text_field( (string) $remote_order['username'] ) : '';
-		$remote_message = ( isset( $remote_order['message'] ) && is_scalar( $remote_order['message'] ) ) ? $this->sanitize_message( (string) $remote_order['message'] ) : '';
+		$cap_str = function ( $val, $max ) {
+			$clean = $this->sanitize_message( $val, $max );
+			return $clean;
+		};
+		$remote_id      = ( isset( $remote_order['id'] ) && is_scalar( $remote_order['id'] ) && ! is_bool( $remote_order['id'] ) ) ? $cap_str( (string) $remote_order['id'], 128 ) : '';
+		$reference      = ( isset( $remote_order['reference'] ) && is_scalar( $remote_order['reference'] ) && ! is_bool( $remote_order['reference'] ) ) ? $cap_str( (string) $remote_order['reference'], 128 ) : '';
+		$amount         = ( isset( $remote_order['amount'] ) && is_numeric( $remote_order['amount'] ) && is_finite( (float) $remote_order['amount'] ) ) ? round( max( 0.0, (float) $remote_order['amount'] ), 4 ) : 0.0;
+		$refunded       = ( isset( $remote_order['refundedAmount'] ) && is_numeric( $remote_order['refundedAmount'] ) && is_finite( (float) $remote_order['refundedAmount'] ) ) ? round( max( 0.0, (float) $remote_order['refundedAmount'] ), 4 ) : 0.0;
+		$username       = ( isset( $remote_order['username'] ) && is_scalar( $remote_order['username'] ) && ! is_bool( $remote_order['username'] ) ) ? $cap_str( (string) $remote_order['username'], 128 ) : '';
+		$remote_message = ( isset( $remote_order['message'] ) && is_scalar( $remote_order['message'] ) && ! is_bool( $remote_order['message'] ) ) ? $this->sanitize_message( (string) $remote_order['message'] ) : '';
 
 		$codes_json = null;
+		$codes      = array();
 		if ( array_key_exists( 'codes', $remote_order ) && is_array( $remote_order['codes'] ) ) {
-			$codes = array();
 			foreach ( $remote_order['codes'] as $raw_code ) {
-				if ( is_string( $raw_code ) || is_numeric( $raw_code ) ) {
-					$code_value = trim( (string) $raw_code );
-					if ( '' !== $code_value ) {
-						$codes[] = $code_value;
+				if ( count( $codes ) >= 100 ) {
+					break;
+				}
+				$code_value = '';
+				if ( is_string( $raw_code ) || ( is_numeric( $raw_code ) && ! is_bool( $raw_code ) ) ) {
+					$code_value = (string) $raw_code;
+				} elseif ( is_array( $raw_code ) && isset( $raw_code['code'] ) && ( is_string( $raw_code['code'] ) || is_numeric( $raw_code['code'] ) ) && ! is_bool( $raw_code['code'] ) ) {
+					$code_value = (string) $raw_code['code'];
+				}
+				$code_value = preg_replace( '/[\x00-\x1F\x7F]/', '', trim( $code_value ) );
+				$code_value = is_string( $code_value ) ? trim( $code_value ) : '';
+				if ( '' !== $code_value ) {
+					if ( $this->text_length( $code_value ) > 512 ) {
+						$code_value = function_exists( 'mb_substr' ) ? mb_substr( $code_value, 0, 512, 'UTF-8' ) : substr( $code_value, 0, 512 );
 					}
-				} elseif ( is_array( $raw_code ) && isset( $raw_code['code'] ) && is_scalar( $raw_code['code'] ) ) {
-					$code_value = trim( (string) $raw_code['code'] );
-					if ( '' !== $code_value ) {
-						$codes[] = $code_value;
-					}
+					$codes[] = $code_value;
 				}
 			}
 			$encoded    = function_exists( 'wp_json_encode' ) ? wp_json_encode( array_values( $codes ) ) : json_encode( array_values( $codes ) );
 			$codes_json = is_string( $encoded ) ? $encoded : '[]';
+		}
+
+		// Block transitions out of final statuses (allow only idempotent enrichment of empty codes/reference).
+		if ( $this->is_final_status( $previous_status ) ) {
+			$enriched           = false;
+			$existing_ref       = trim( (string) $item->get_meta( '_bt_reference', true ) );
+			$existing_codes_raw = trim( (string) $item->get_meta( '_bt_codes_json', true ) );
+			$existing_codes     = '' !== $existing_codes_raw ? json_decode( $existing_codes_raw, true ) : array();
+			if ( '' === $existing_ref && '' !== $reference ) {
+				$item->update_meta_data( '_bt_reference', $reference );
+				$enriched = true;
+			}
+			if ( empty( $existing_codes ) && ! empty( $codes ) && null !== $codes_json ) {
+				$item->update_meta_data( '_bt_codes_json', $codes_json );
+				$enriched = true;
+			}
+			if ( $enriched ) {
+				$item->update_meta_data( '_bt_last_checked_at', gmdate( 'c' ) );
+				$item->save_meta_data();
+			} elseif ( $previous_status !== $status ) {
+				$this->log(
+					'info',
+					'BreakTopup remote update blocked: cannot transition out of final status.',
+					array(
+						'order_id'        => $order_id,
+						'item_id'         => $item_id,
+						'previous_status' => $previous_status,
+						'incoming_status' => $status,
+						'source'          => (string) $source,
+					)
+				);
+			}
+			return $enriched;
 		}
 
 		$item->update_meta_data( '_bt_status', $status );
@@ -2173,7 +2527,11 @@ class Breaktopup_Order {
 		$item->update_meta_data( '_bt_amount', $amount );
 		$item->update_meta_data( '_bt_refunded_amount', $refunded );
 		if ( null !== $codes_json ) {
-			$item->update_meta_data( '_bt_codes_json', $codes_json );
+			$existing_codes_raw = trim( (string) $item->get_meta( '_bt_codes_json', true ) );
+			$existing_codes     = '' !== $existing_codes_raw ? json_decode( $existing_codes_raw, true ) : array();
+			if ( ! empty( $codes ) || empty( $existing_codes ) ) {
+				$item->update_meta_data( '_bt_codes_json', $codes_json );
+			}
 		}
 		if ( '' !== $username ) {
 			$item->update_meta_data( '_bt_username', $username );
@@ -2337,8 +2695,9 @@ class Breaktopup_Order {
 			return false;
 		}
 
-		$lock = $this->item_lock_name( $order_id, $item_id );
-		if ( ! $this->acquire_lock( $lock, self::LOCK_TTL ) ) {
+		$lock       = $this->item_lock_name( $order_id, $item_id );
+		$lock_token = $this->acquire_lock( $lock, self::LOCK_TTL );
+		if ( false === $lock_token ) {
 			$this->log(
 				'info',
 				'BreakTopup item lock busy; status poll skipped.',
@@ -2372,11 +2731,29 @@ class Breaktopup_Order {
 				return false;
 			}
 
-			// Respect global HTTP 429 cooldown across workers before polling.
+			$submitted_at = (int) $item->get_meta( '_bt_submitted_at', true );
+			if ( $submitted_at > 0 && ( time() - $submitted_at ) > self::MAX_POLL_AGE_SECONDS ) {
+				if ( 'unknown' === $status ) {
+					$this->set_item_error_state( $item, 'unknown_needs_review', 'poll_expired', 'Polling stopped after 7 days; manual verification required.', 0 );
+				} else {
+					$item->update_meta_data( '_bt_last_error_code', 'poll_expired' );
+					$item->update_meta_data( '_bt_last_error_message', 'Automatic polling stopped after 7 days; use Check status to refresh manually.' );
+					$item->update_meta_data( '_bt_last_checked_at', gmdate( 'c' ) );
+					$item->save_meta_data();
+				}
+				$this->add_note(
+					$order,
+					sprintf( 'BreakTopup automatic polling for item "%s" (orderid %s) stopped after 7 days. Use Check status to verify manually.', $item->get_name(), $orderid )
+				);
+				$this->unschedule_poll_actions( $order_id, $item_id, $orderid );
+				return true;
+			}
+
+			// Respect global HTTP 429 cooldown for orders across workers before polling.
 			if ( class_exists( 'Breaktopup_API' ) && method_exists( 'Breaktopup_API', 'get_rate_limit_cooldown_remaining' ) ) {
-				$cooldown = Breaktopup_API::get_rate_limit_cooldown_remaining();
+				$cooldown = Breaktopup_API::get_rate_limit_cooldown_remaining( 'orders' );
 				if ( $cooldown > 0 ) {
-					$this->schedule_poll( $order_id, $item_id, $orderid, max( 5, $cooldown ), false );
+					$this->schedule_poll( $order_id, $item_id, $orderid, max( 5, $cooldown ), true );
 					$out = true;
 					return true;
 				}
@@ -2398,7 +2775,7 @@ class Breaktopup_Order {
 
 			$http    = isset( $result['status'] ) ? (int) $result['status'] : 0;
 			$ok      = ! empty( $result['ok'] );
-			$code    = ( isset( $result['code'] ) && is_scalar( $result['code'] ) ) ? trim( (string) $result['code'] ) : '';
+			$code    = ( isset( $result['code'] ) && is_scalar( $result['code'] ) ) ? $this->sanitize_error_code( (string) $result['code'] ) : '';
 			$message = ( isset( $result['message'] ) && is_scalar( $result['message'] ) ) ? trim( (string) $result['message'] ) : '';
 			$remote  = ( $ok && isset( $result['data'] ) && is_array( $result['data'] ) && isset( $result['data']['order'] ) && is_array( $result['data']['order'] ) )
 				? $result['data']['order']
@@ -2406,8 +2783,11 @@ class Breaktopup_Order {
 
 			// Order found: apply status (idempotent, stale-guarded) and schedule next poll if still non-final.
 			if ( $ok && null !== $remote ) {
+				$item->update_meta_data( '_bt_auth_fail_count', 0 );
+				$item->save_meta_data();
 				$applied = $this->apply_remote_order( $order_id, $item_id, $remote, 'poll' );
-				$item    = $this->get_order_item( $order, $item_id );
+				$order   = wc_get_order( $order_id );
+				$item    = $order ? $this->get_order_item( $order, $item_id ) : false;
 				$current = $item ? $this->item_status( $item ) : '';
 				if ( $this->is_final_status( $current ) ) {
 					$out = true;
@@ -2419,7 +2799,7 @@ class Breaktopup_Order {
 					$item->save_meta_data();
 				}
 				$delay = $this->poll_delay_for_count( $poll_count );
-				$this->schedule_poll( $order_id, $item_id, $orderid, $delay, false );
+				$this->schedule_poll( $order_id, $item_id, $orderid, $delay, true );
 				$out = $applied;
 				return $out;
 			}
@@ -2434,6 +2814,7 @@ class Breaktopup_Order {
 				}
 				$count_404  = (int) $item->get_meta( '_bt_404_count', true ) + 1;
 				$poll_count = (int) $item->get_meta( '_bt_poll_count', true ) + 1;
+				$item->update_meta_data( '_bt_auth_fail_count', 0 );
 				$item->update_meta_data( '_bt_404_count', $count_404 );
 				$item->update_meta_data( '_bt_poll_count', $poll_count );
 				$item->update_meta_data( '_bt_last_http_status', 404 );
@@ -2445,20 +2826,41 @@ class Breaktopup_Order {
 				$elapsed = max( 0, $now - $first_404_at );
 
 				if ( $elapsed >= self::RECOVER_404_WAIT && $count_404 >= self::RECOVER_404_POLLS && 'unknown' === $status ) {
-					$recover         = true;
-					$recover_orderid = $orderid;
-					$out             = true;
-					$this->log(
-						'info',
-						'BreakTopup order still 404 after wait window; queueing recover resend with same orderid.',
-						array(
-							'order_id'  => $order_id,
-							'item_id'   => $item_id,
-							'orderid'   => $orderid,
-							'elapsed'   => $elapsed,
-							'count_404' => $count_404,
-						)
-					);
+					$recover_count = (int) $item->get_meta( '_bt_recover_count', true );
+					if ( $recover_count >= self::MAX_RECOVER_ATTEMPTS ) {
+						$this->set_item_error_state(
+							$item,
+							'unknown_needs_review',
+							'recover_exhausted',
+							sprintf( 'Automatic recovery exhausted after %d attempts; manual verification required.', $recover_count ),
+							404
+						);
+						$this->add_note(
+							$order,
+							sprintf(
+								'BreakTopup item "%s" (orderid %s) exhausted %d recovery attempts and requires manual verification.',
+								$item->get_name(),
+								$orderid,
+								$recover_count
+							)
+						);
+						$out = true;
+					} else {
+						$recover         = true;
+						$recover_orderid = $orderid;
+						$out             = true;
+						$this->log(
+							'info',
+							'BreakTopup order still 404 after wait window; queueing recover resend with same orderid.',
+							array(
+								'order_id'  => $order_id,
+								'item_id'   => $item_id,
+								'orderid'   => $orderid,
+								'elapsed'   => $elapsed,
+								'count_404' => $count_404,
+							)
+						);
+					}
 				} else {
 					if ( 'unknown' === $status ) {
 						$remaining = max( 0, self::RECOVER_404_WAIT - $elapsed );
@@ -2466,7 +2868,7 @@ class Breaktopup_Order {
 					} else {
 						$delay = $this->poll_delay_for_count( $poll_count );
 					}
-					$this->schedule_poll( $order_id, $item_id, $orderid, $delay, false );
+					$this->schedule_poll( $order_id, $item_id, $orderid, $delay, true );
 					$this->log(
 						'info',
 						'BreakTopup order 404; polling again without resending.',
@@ -2490,7 +2892,7 @@ class Breaktopup_Order {
 				$err_code = '' !== $code ? $code : 'rate_limited';
 				$err_msg  = '' !== $message ? $message : 'BreakTopup rate limit while checking order status; retrying.';
 				$this->set_item_error_state( $item, $this->item_status( $item ), $err_code, $err_msg, 429 );
-				$this->schedule_poll( $order_id, $item_id, $orderid, $delay, false );
+				$this->schedule_poll( $order_id, $item_id, $orderid, $delay, true );
 				$this->log(
 					'warning',
 					'BreakTopup status poll rate-limited; rescheduled.',
@@ -2517,8 +2919,8 @@ class Breaktopup_Order {
 				$item->update_meta_data( '_bt_last_http_status', $http );
 				$item->update_meta_data( '_bt_last_checked_at', gmdate( 'c' ) );
 				$item->save_meta_data();
-				$delay = max( 30, $this->retry_delay_from_result( $result, $poll_count <= 10 ? 30 : 60, 5 ) );
-				$this->schedule_poll( $order_id, $item_id, $orderid, $delay, false );
+				$delay = max( 30, $this->retry_delay_from_result( $result, $this->poll_delay_for_count( $poll_count ), 5 ) );
+				$this->schedule_poll( $order_id, $item_id, $orderid, $delay, true );
 				$this->log(
 					'warning',
 					'BreakTopup status poll failed; retrying without resubmitting.',
@@ -2535,7 +2937,34 @@ class Breaktopup_Order {
 				return true;
 			}
 
-			// Other non-ok responses (e.g. 401/403/400): keep current non-final state, record error, retry slowly.
+			// Persistent 401/403: pause polling after 3 consecutive auth failures to avoid hammering with invalid credentials.
+			if ( in_array( $http, array( 401, 403 ), true ) ) {
+				$auth_fails = (int) $item->get_meta( '_bt_auth_fail_count', true ) + 1;
+				$poll_count = (int) $item->get_meta( '_bt_poll_count', true ) + 1;
+				$err_code   = '' !== $code ? $code : 'http_' . $http;
+				$err_msg    = '' !== $message ? $message : 'BreakTopup authentication/permission error while checking status.';
+				$item->update_meta_data( '_bt_auth_fail_count', $auth_fails );
+				$item->update_meta_data( '_bt_poll_count', $poll_count );
+				$item->update_meta_data( '_bt_last_error_code', $err_code );
+				$item->update_meta_data( '_bt_last_error_message', $this->sanitize_message( $err_msg ) );
+				$item->update_meta_data( '_bt_last_http_status', $http );
+				$item->update_meta_data( '_bt_last_checked_at', gmdate( 'c' ) );
+				$item->save_meta_data();
+				if ( $auth_fails >= 3 ) {
+					$this->add_note(
+						$order,
+						sprintf( 'BreakTopup polling paused for item "%s" (orderid %s) after %d consecutive HTTP %d responses. Check API key and use Check status manually.', $item->get_name(), $orderid, $auth_fails, $http )
+					);
+					$this->unschedule_poll_actions( $order_id, $item_id, $orderid );
+					$out = true;
+					return true;
+				}
+				$this->schedule_poll( $order_id, $item_id, $orderid, 300, true );
+				$out = true;
+				return true;
+			}
+
+			// Other non-ok responses (e.g. 400): keep current non-final state, record error, retry slowly.
 			$poll_count = (int) $item->get_meta( '_bt_poll_count', true ) + 1;
 			$err_code   = '' !== $code ? $code : ( $http > 0 ? 'http_' . $http : 'poll_failed' );
 			$err_msg    = '' !== $message ? $message : 'BreakTopup status check returned an error; retrying.';
@@ -2545,8 +2974,8 @@ class Breaktopup_Order {
 			$item->update_meta_data( '_bt_last_http_status', $http );
 			$item->update_meta_data( '_bt_last_checked_at', gmdate( 'c' ) );
 			$item->save_meta_data();
-			$delay = max( 60, $this->retry_delay_from_result( $result, 60, 5 ) );
-			$this->schedule_poll( $order_id, $item_id, $orderid, $delay, false );
+			$delay = max( 60, $this->retry_delay_from_result( $result, $this->poll_delay_for_count( $poll_count ), 5 ) );
+			$this->schedule_poll( $order_id, $item_id, $orderid, $delay, true );
 			$this->log(
 				'warning',
 				'BreakTopup status poll returned an error; retrying.',
@@ -2573,19 +3002,19 @@ class Breaktopup_Order {
 				)
 			);
 			try {
-				$this->schedule_poll( $order_id, $item_id, $orderid, 60, false );
+				$this->schedule_poll( $order_id, $item_id, $orderid, 60, true );
 			} catch ( \Throwable $e2 ) {
 				unset( $e2 );
 			}
 			return false;
 		} finally {
-			$this->release_lock( $lock );
+			$this->release_lock( $lock, $lock_token );
 			if ( $recover && '' !== $recover_orderid ) {
 				// Enqueue recover asynchronously instead of blocking the poll worker with a 200s POST.
 				$scheduled = $this->schedule_submit( $order_id, $item_id, 'recover', 0 );
 				if ( 'scheduled' !== $scheduled && 'exists' !== $scheduled ) {
 					// Keep polling so the item cannot get stranded in 'unknown'.
-					$this->schedule_poll( $order_id, $item_id, $recover_orderid, 60, false );
+					$this->schedule_poll( $order_id, $item_id, $recover_orderid, 60, true );
 				}
 			}
 		}
@@ -2598,27 +3027,47 @@ class Breaktopup_Order {
 	/**
 	 * Scheduled action handler: breaktopup_apply_order_update.
 	 *
-	 * Applies a webhook order object under the item lock. If the lock is busy the
-	 * update is deferred (never dropped) because apply_remote_order is idempotent.
+	 * Applies a webhook order object under the item lock (or fetches via GET /order/:orderid
+	 * when the scheduled payload was minimized). Defers with exponential backoff up to 10 attempts.
 	 *
-	 * @param int   $order_id     WooCommerce order ID.
-	 * @param int   $item_id      WooCommerce order item ID.
-	 * @param array $remote_order BreakTopup order object from the webhook payload.
+	 * @param int        $order_id     WooCommerce order ID.
+	 * @param int        $item_id      WooCommerce order item ID.
+	 * @param array|null $remote_order BreakTopup order object (or null/empty to fetch).
+	 * @param int        $attempt      Deferral attempt counter.
 	 * @return bool
 	 */
-	public function handle_webhook_update( $order_id, $item_id, $remote_order = array() ) {
+	public function handle_webhook_update( $order_id, $item_id, $remote_order = null, $attempt = 0 ) {
 		$order_id = absint( $order_id );
 		$item_id  = absint( $item_id );
-		if ( ! $order_id || ! $item_id || ! is_array( $remote_order ) ) {
+		$attempt  = max( 0, (int) $attempt );
+		if ( ! $order_id || ! $item_id ) {
+			return false;
+		}
+		if ( null !== $remote_order && ! is_array( $remote_order ) ) {
 			return false;
 		}
 
-		$lock = $this->item_lock_name( $order_id, $item_id );
-		if ( ! $this->acquire_lock( $lock, self::LOCK_TTL ) ) {
-			$rescheduled = $this->schedule_async(
+		$lock       = $this->item_lock_name( $order_id, $item_id );
+		$lock_token = $this->acquire_lock( $lock, self::LOCK_TTL );
+		if ( false === $lock_token ) {
+			if ( $attempt >= 10 ) {
+				$this->log(
+					'warning',
+					'BreakTopup webhook update dropped after 10 busy-lock deferrals.',
+					array(
+						'order_id' => $order_id,
+						'item_id'  => $item_id,
+						'attempt'  => $attempt,
+					)
+				);
+				return false;
+			}
+			$next_attempt = $attempt + 1;
+			$delay        = 5 * ( 2 ** min( 5, $attempt ) );
+			$rescheduled  = $this->schedule_async(
 				'breaktopup_apply_order_update',
-				array( $order_id, $item_id, $remote_order ),
-				time() + 5,
+				array( $order_id, $item_id, $remote_order, $next_attempt ),
+				time() + $delay,
 				false
 			);
 			$this->log(
@@ -2627,6 +3076,8 @@ class Breaktopup_Order {
 				array(
 					'order_id'    => $order_id,
 					'item_id'     => $item_id,
+					'attempt'     => $next_attempt,
+					'delay'       => $delay,
 					'rescheduled' => $rescheduled ? 1 : 0,
 				)
 			);
@@ -2634,6 +3085,34 @@ class Breaktopup_Order {
 		}
 
 		try {
+			if ( empty( $remote_order ) ) {
+				$order = wc_get_order( $order_id );
+				$item  = $order ? $this->get_order_item( $order, $item_id ) : false;
+				$oid   = $item ? trim( (string) $item->get_meta( '_bt_orderid', true ) ) : '';
+				if ( '' === $oid ) {
+					return false;
+				}
+				if ( class_exists( 'Breaktopup_API' ) && method_exists( 'Breaktopup_API', 'get_rate_limit_cooldown_remaining' ) ) {
+					$cooldown = Breaktopup_API::get_rate_limit_cooldown_remaining( 'orders' );
+					if ( $cooldown > 0 ) {
+						if ( $attempt < 10 ) {
+							$this->schedule_async(
+								'breaktopup_apply_order_update',
+								array( $order_id, $item_id, null, $attempt + 1 ),
+								time() + max( 5, $cooldown ),
+								false
+							);
+						}
+						return false;
+					}
+				}
+				$res = $this->api()->get_order( $oid );
+				if ( ! is_array( $res ) || empty( $res['ok'] ) || ! isset( $res['data']['order'] ) || ! is_array( $res['data']['order'] ) ) {
+					return false;
+				}
+				$remote_order = $res['data']['order'];
+			}
+
 			$applied = $this->apply_remote_order( $order_id, $item_id, $remote_order, 'webhook' );
 			if ( $applied ) {
 				$order = wc_get_order( $order_id );
@@ -2655,12 +3134,12 @@ class Breaktopup_Order {
 			);
 			return false;
 		} finally {
-			$this->release_lock( $lock );
+			$this->release_lock( $lock, $lock_token );
 		}
 	}
 
 	/**
-	 * Locate a WooCommerce order item by its stored partner orderid.
+	 * Locate a WooCommerce order item by its stored partner orderid (case-sensitive exact match).
 	 *
 	 * Works with both posts and HPOS storage because it queries the shared order
 	 * item tables (woocommerce_order_items / woocommerce_order_itemmeta).
@@ -2683,29 +3162,38 @@ class Breaktopup_Order {
 		$array_a     = defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A';
 		$prev        = $wpdb->suppress_errors( true );
 
-		$row = $wpdb->get_row(
+		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT oi.order_id, oi.order_item_id
+				"SELECT oi.order_id, oi.order_item_id, oim.meta_value
 				FROM {$items_table} oi
 				INNER JOIN {$meta_table} oim ON oim.order_item_id = oi.order_item_id
 				WHERE oi.order_item_type = 'line_item'
 					AND oim.meta_key = '_bt_orderid'
 					AND oim.meta_value = %s
 				ORDER BY oi.order_item_id DESC
-				LIMIT 1",
+				LIMIT 10",
 				$orderid
 			),
 			$array_a
 		);
 		$wpdb->suppress_errors( $prev );
 
-		if ( ! is_array( $row ) || empty( $row['order_id'] ) || empty( $row['order_item_id'] ) ) {
+		if ( ! is_array( $rows ) || empty( $rows ) ) {
 			return null;
 		}
-		return array(
-			'order_id' => (int) $row['order_id'],
-			'item_id'  => (int) $row['order_item_id'],
-		);
+		foreach ( $rows as $row ) {
+			if ( ! is_array( $row ) || empty( $row['order_id'] ) || empty( $row['order_item_id'] ) ) {
+				continue;
+			}
+			$stored = isset( $row['meta_value'] ) ? trim( (string) $row['meta_value'] ) : '';
+			if ( 0 === strcmp( $stored, $orderid ) ) {
+				return array(
+					'order_id' => (int) $row['order_id'],
+					'item_id'  => (int) $row['order_item_id'],
+				);
+			}
+		}
+		return null;
 	}
 
 	// ==================================================================
@@ -2769,8 +3257,9 @@ class Breaktopup_Order {
 			return new WP_Error( 'bt_no_orderid', 'This item has no BreakTopup orderid yet.' );
 		}
 
-		$lock = $this->item_lock_name( $order_id, $item_id );
-		if ( ! $this->acquire_lock( $lock, self::LOCK_TTL ) ) {
+		$lock       = $this->item_lock_name( $order_id, $item_id );
+		$lock_token = $this->acquire_lock( $lock, self::LOCK_TTL );
+		if ( false === $lock_token ) {
 			return new WP_Error( 'bt_locked', 'Another BreakTopup operation is already running for this item. Try again shortly.' );
 		}
 
@@ -2788,17 +3277,17 @@ class Breaktopup_Order {
 			if ( 'repriced_needs_review' === $status ) {
 				return new WP_Error( 'bt_no_remote_order', 'No remote order was placed; approve retry or mark failed.' );
 			}
-			if ( ! in_array( $status, array( 'unknown', 'pending', 'processing', 'review', 'success', 'partial', 'failed' ), true ) ) {
+			if ( ! in_array( $status, array( 'unknown', 'unknown_needs_review', 'pending', 'processing', 'review', 'success', 'partial', 'failed' ), true ) ) {
 				return new WP_Error( 'bt_not_submitted', 'This item has not been submitted to BreakTopup yet.' );
 			}
 
-			// Respect global HTTP 429 cooldown across workers before polling.
+			// Respect global HTTP 429 cooldown for orders across workers before polling.
 			if ( class_exists( 'Breaktopup_API' ) && method_exists( 'Breaktopup_API', 'get_rate_limit_cooldown_remaining' ) ) {
-				$cooldown = Breaktopup_API::get_rate_limit_cooldown_remaining();
+				$cooldown = Breaktopup_API::get_rate_limit_cooldown_remaining( 'orders' );
 				if ( $cooldown > 0 ) {
-					$this->schedule_poll( $order_id, $item_id, $orderid, max( 5, $cooldown ), false );
-					$out = true;
-					return true;
+					$delay = max( 5, $cooldown );
+					$this->schedule_poll( $order_id, $item_id, $orderid, $delay, true );
+					return new WP_Error( 'bt_rate_limited', sprintf( 'BreakTopup rate-limit cooldown active. Try again in about %d seconds.', $delay ) );
 				}
 			}
 
@@ -2817,7 +3306,7 @@ class Breaktopup_Order {
 			}
 			$http    = isset( $result['status'] ) ? (int) $result['status'] : 0;
 			$ok      = ! empty( $result['ok'] );
-			$code    = ( isset( $result['code'] ) && is_scalar( $result['code'] ) ) ? trim( (string) $result['code'] ) : '';
+			$code    = ( isset( $result['code'] ) && is_scalar( $result['code'] ) ) ? $this->sanitize_error_code( (string) $result['code'] ) : '';
 			$message = ( isset( $result['message'] ) && is_scalar( $result['message'] ) ) ? trim( (string) $result['message'] ) : '';
 			$remote  = ( $ok && isset( $result['data'] ) && is_array( $result['data'] ) && isset( $result['data']['order'] ) && is_array( $result['data']['order'] ) )
 				? $result['data']['order']
@@ -2890,7 +3379,7 @@ class Breaktopup_Order {
 			);
 			return new WP_Error( 'bt_check_error', 'Unexpected error while checking BreakTopup status.' );
 		} finally {
-			$this->release_lock( $lock );
+			$this->release_lock( $lock, $lock_token );
 		}
 	}
 
@@ -3022,10 +3511,11 @@ class Breaktopup_Order {
 	 * @return array|WP_Error
 	 */
 	public function approve_repriced( $order_id, $item_id ) {
-		$order_id = absint( $order_id );
-		$item_id  = absint( $item_id );
-		$lock     = $this->item_lock_name( $order_id, $item_id );
-		if ( ! $this->acquire_lock( $lock, self::LOCK_TTL ) ) {
+		$order_id   = absint( $order_id );
+		$item_id    = absint( $item_id );
+		$lock       = $this->item_lock_name( $order_id, $item_id );
+		$lock_token = $this->acquire_lock( $lock, self::LOCK_TTL );
+		if ( false === $lock_token ) {
 			return new WP_Error( 'bt_locked', 'Another BreakTopup operation is already running for this item. Try again shortly.' );
 		}
 
@@ -3041,18 +3531,19 @@ class Breaktopup_Order {
 				return new WP_Error( 'bt_not_repriced', 'This item is not waiting for price approval.' );
 			}
 
-			$new_cost = round( max( 0.0, (float) $item->get_meta( '_bt_new_cost_usd', true ) ), 4 );
+			$raw_new_cost = $item->get_meta( '_bt_new_cost_usd', true );
+			$new_cost     = ( is_numeric( $raw_new_cost ) && is_finite( (float) $raw_new_cost ) ) ? round( max( 0.0, (float) $raw_new_cost ), 4 ) : 0.0;
 			if ( $new_cost <= 0 ) {
 				$bt_pid  = trim( (string) $item->get_meta( '_bt_product_id', true ) );
 				$game_id = trim( (string) $item->get_meta( '_bt_game_id_snapshot', true ) );
 				$pack_id = trim( (string) $item->get_meta( '_bt_pack_id', true ) );
 				$fetched = $this->refresh_cost_from_api( $bt_pid, $game_id, $pack_id );
-				if ( $fetched > 0 ) {
+				if ( is_finite( $fetched ) && $fetched > 0 ) {
 					$new_cost = round( $fetched, 4 );
 					$item->update_meta_data( '_bt_new_cost_usd', $new_cost );
 				}
 			}
-			if ( $new_cost <= 0 ) {
+			if ( ! is_finite( $new_cost ) || $new_cost <= 0 ) {
 				return new WP_Error( 'bt_no_new_cost', 'The latest BreakTopup price is not known yet. Sync prices (or check the API), then approve again.' );
 			}
 			if ( $this->has_pending_submit( $order_id, $item_id ) ) {
@@ -3102,7 +3593,7 @@ class Breaktopup_Order {
 				'message' => 'Repriced item approved. Retry queued with the same orderid.',
 			);
 		} finally {
-			$this->release_lock( $lock );
+			$this->release_lock( $lock, $lock_token );
 		}
 	}
 
@@ -3114,10 +3605,11 @@ class Breaktopup_Order {
 	 * @return array|WP_Error
 	 */
 	public function mark_failed_repriced( $order_id, $item_id ) {
-		$order_id = absint( $order_id );
-		$item_id  = absint( $item_id );
-		$lock     = $this->item_lock_name( $order_id, $item_id );
-		if ( ! $this->acquire_lock( $lock, self::LOCK_TTL ) ) {
+		$order_id   = absint( $order_id );
+		$item_id    = absint( $item_id );
+		$lock       = $this->item_lock_name( $order_id, $item_id );
+		$lock_token = $this->acquire_lock( $lock, self::LOCK_TTL );
+		if ( false === $lock_token ) {
 			return new WP_Error( 'bt_locked', 'Another BreakTopup operation is already running for this item. Try again shortly.' );
 		}
 
@@ -3145,14 +3637,14 @@ class Breaktopup_Order {
 				'message' => 'Item marked failed. No remote order was placed.',
 			);
 		} finally {
-			$this->release_lock( $lock );
+			$this->release_lock( $lock, $lock_token );
 		}
 	}
 
 	/**
 	 * Automatically re-queue items paused in awaiting_balance once wallet funds recover.
 	 *
-	 * @param int $limit Max items to inspect per pass.
+	 * @param int $limit Max paid items to inspect per pass.
 	 * @return int Number of items re-queued.
 	 */
 	public function retry_awaiting_balance_items( $limit = 15 ) {
@@ -3162,71 +3654,117 @@ class Breaktopup_Order {
 		if ( ! function_exists( 'wc_get_order' ) ) {
 			return 0;
 		}
+		if ( class_exists( 'Breaktopup_API' ) && method_exists( 'Breaktopup_API', 'get_rate_limit_cooldown_remaining' ) ) {
+			if ( Breaktopup_API::get_rate_limit_cooldown_remaining( 'orders' ) > 0 ) {
+				return 0;
+			}
+		}
 		global $wpdb;
 		if ( ! $wpdb || ! is_object( $wpdb ) || empty( $wpdb->prefix ) ) {
 			return 0;
 		}
-		$items_tbl    = $wpdb->prefix . 'woocommerce_order_items';
-		$itemmeta_tbl = $wpdb->prefix . 'woocommerce_order_itemmeta';
-		$limit        = max( 1, min( 50, (int) $limit ) );
-		$rows         = $wpdb->get_results(
-			$wpdb->prepare(
-				"SELECT oi.order_id, oi.order_item_id FROM {$items_tbl} oi INNER JOIN {$itemmeta_tbl} im ON im.order_item_id = oi.order_item_id WHERE im.meta_key = '_bt_status' AND im.meta_value = 'awaiting_balance' ORDER BY oi.order_item_id ASC LIMIT %d",
-				$limit
-			),
-			defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A'
-		);
-		if ( ! is_array( $rows ) || empty( $rows ) ) {
+
+		$lock       = 'breaktopup_awaiting_balance_lock';
+		$lock_token = $this->acquire_lock( $lock, 300 );
+		if ( false === $lock_token ) {
 			return 0;
 		}
 
-		$api_res = $this->api()->get_balance();
-		if ( empty( $api_res['ok'] ) || ! isset( $api_res['data']['balance'] ) || ! is_numeric( $api_res['data']['balance'] ) ) {
-			return 0;
-		}
-		$balance = (float) $api_res['data']['balance'];
-		if ( $balance <= 0 ) {
-			return 0;
-		}
+		try {
+			$api_res = $this->api()->get_balance();
+			if ( empty( $api_res['ok'] ) || ! isset( $api_res['data']['balance'] ) || ! is_numeric( $api_res['data']['balance'] ) ) {
+				return 0;
+			}
+			$balance = (float) $api_res['data']['balance'];
+			if ( ! is_finite( $balance ) || $balance <= 0.0 ) {
+				return 0;
+			}
 
-		$queued = 0;
-		foreach ( $rows as $row ) {
-			$order_id = isset( $row['order_id'] ) ? (int) $row['order_id'] : 0;
-			$item_id  = isset( $row['order_item_id'] ) ? (int) $row['order_item_id'] : 0;
-			if ( $order_id <= 0 || $item_id <= 0 ) {
-				continue;
-			}
-			$order = wc_get_order( $order_id );
-			if ( ! $order || ! $this->order_is_paid( $order ) ) {
-				continue;
-			}
-			$item = $this->get_order_item( $order, $item_id );
-			if ( ! $item || 'awaiting_balance' !== $this->item_status( $item ) ) {
-				continue;
-			}
-			$cost = max( 0.0, (float) $item->get_meta( '_bt_cost_usd', true ) );
-			$qty  = max( 1, (int) $item->get_quantity() );
-			$need = $cost * $qty;
-			if ( $need > 0 && $balance + 0.00001 < $need ) {
-				continue;
-			}
-			if ( $this->has_pending_submit( $order_id, $item_id ) ) {
-				continue;
-			}
-			$res = $this->schedule_submit( $order_id, $item_id, 'retry', 0 );
-			if ( 'scheduled' === $res ) {
-				$balance = max( 0.0, $balance - $need );
-				$queued++;
-				$this->add_note(
-					$order,
-					sprintf(
-						'BreakTopup wallet balance recovered; automatically queued retry for item "%s".',
-						$item->get_name()
-					)
+			$items_tbl    = $wpdb->prefix . 'woocommerce_order_items';
+			$itemmeta_tbl = $wpdb->prefix . 'woocommerce_order_itemmeta';
+			$limit        = max( 1, min( 50, (int) $limit ) );
+			$batch_size   = 50;
+			$last_id      = 0;
+			$inspected    = 0;
+			$queued       = 0;
+			$array_a      = defined( 'ARRAY_A' ) ? ARRAY_A : 'ARRAY_A';
+
+			for ( $page = 0; $page < 10 && $inspected < $limit; $page++ ) {
+				$rows = $wpdb->get_results(
+					$wpdb->prepare(
+						"SELECT oi.order_id, oi.order_item_id
+						FROM {$items_tbl} oi
+						INNER JOIN {$itemmeta_tbl} im ON im.order_item_id = oi.order_item_id
+						WHERE oi.order_item_type = 'line_item'
+							AND im.meta_key = '_bt_status'
+							AND im.meta_value = 'awaiting_balance'
+							AND oi.order_item_id > %d
+						ORDER BY oi.order_item_id ASC
+						LIMIT %d",
+						$last_id,
+						$batch_size
+					),
+					$array_a
 				);
-			}
-		}
+				if ( ! is_array( $rows ) || empty( $rows ) ) {
+					break;
+				}
 
-		return $queued;
+				foreach ( $rows as $row ) {
+					$order_id = isset( $row['order_id'] ) ? (int) $row['order_id'] : 0;
+					$item_id  = isset( $row['order_item_id'] ) ? (int) $row['order_item_id'] : 0;
+					$last_id  = max( $last_id, $item_id );
+					if ( $order_id <= 0 || $item_id <= 0 ) {
+						continue;
+					}
+					$order = wc_get_order( $order_id );
+					if ( ! $order || ! $this->order_is_paid( $order ) ) {
+						continue;
+					}
+					$item = $this->get_order_item( $order, $item_id );
+					if ( ! $item || $this->item_is_fully_refunded( $order, $item ) || 'awaiting_balance' !== $this->item_status( $item ) ) {
+						continue;
+					}
+					$inspected++;
+
+					$raw_cost = $item->get_meta( '_bt_cost_usd', true );
+					$cost     = ( is_numeric( $raw_cost ) && is_finite( (float) $raw_cost ) ) ? (float) $raw_cost : 0.0;
+					if ( $cost <= 0.0 ) {
+						continue;
+					}
+					$qty  = max( 1, (int) $item->get_quantity() );
+					$need = $cost * $qty;
+					if ( $balance + 0.00001 < $need ) {
+						continue;
+					}
+					if ( $this->has_pending_submit( $order_id, $item_id ) ) {
+						continue;
+					}
+					$res = $this->schedule_submit( $order_id, $item_id, 'retry', 0 );
+					if ( 'scheduled' === $res ) {
+						$balance = max( 0.0, $balance - $need );
+						$queued++;
+						$this->add_note(
+							$order,
+							sprintf(
+								'BreakTopup wallet balance recovered; automatically queued retry for item "%s".',
+								$item->get_name()
+							)
+						);
+					}
+					if ( $inspected >= $limit ) {
+						break;
+					}
+				}
+
+				if ( count( $rows ) < $batch_size ) {
+					break;
+				}
+			}
+
+			return $queued;
+		} finally {
+			$this->release_lock( $lock, $lock_token );
+		}
 	}
 }

@@ -35,9 +35,10 @@
 	var initialized = false;
 	var copyResetTimers = typeof WeakMap === 'function' ? new WeakMap() : null;
 	var ncBusy = false;
-	var localProductMap = {};
-	var localGameMap = {};
+	var localProductMap = Object.create(null);
+	var localGameMap = Object.create(null);
 	var liveRate = 0;
+	var modalToken = 0;
 
 	function getSettings() {
 		return (window.BreaktopupSettings && typeof window.BreaktopupSettings === 'object')
@@ -248,7 +249,8 @@
 		}
 		var fd = new FormData();
 		fd.append('action', action);
-		fd.append('nonce', cfg.nonce || '');
+		var nonce = (action === 'breaktopup_namecheck_buy' && cfg.buyNonce) ? cfg.buyNonce : (cfg.nonce || '');
+		fd.append('nonce', nonce);
 		appendFormData(fd, data);
 		return postFormData(cfg.ajaxUrl, fd);
 	}
@@ -946,6 +948,7 @@
 	}
 
 	function openModal(title, bodyHtml) {
+		modalToken += 1;
 		var backdrop = ensureModal();
 		var titleEl = document.getElementById('breaktopup-modal-title');
 		var bodyEl = document.getElementById('breaktopup-modal-body');
@@ -959,6 +962,7 @@
 	}
 
 	function closeModal() {
+		modalToken += 1;
 		var backdrop = document.getElementById('breaktopup-modal-backdrop');
 		if (backdrop) {
 			backdrop.setAttribute('hidden', 'hidden');
@@ -987,6 +991,7 @@
 
 		openModal(
 			'Setup Pack: ' + btName + ' (' + btProductId + (usdPrice ? ' · $' + usdPrice : '') + ')',
+			'<div class="breaktopup-pack-modal-wrap">' +
 			'<p class="breaktopup-modal-prompt"><strong>Do you already have this product in your WooCommerce store?</strong></p>' +
 			'<div class="breaktopup-modal-tabs" role="tablist">' +
 				'<button type="button" class="button button-primary breaktopup-modal-tab-btn is-active" data-modal-tab="attach">Yes — Attach to Existing Product</button>' +
@@ -1035,10 +1040,13 @@
 					'<button type="button" class="button button-primary" id="bt-create-pack-btn">Create Product</button>' +
 				'</div>' +
 			'</div>' +
-			'<div id="breaktopup-modal-status" class="breaktopup-result" aria-live="polite"></div>'
+			'<div id="breaktopup-modal-status" class="breaktopup-result" aria-live="polite"></div>' +
+			'</div>'
 		);
 
+		var token = modalToken;
 		var bodyEl = document.getElementById('breaktopup-modal-body');
+		var wrapEl = (bodyEl && bodyEl.querySelector('.breaktopup-pack-modal-wrap')) || bodyEl;
 		var statusEl = document.getElementById('breaktopup-modal-status');
 		var prodSelect = document.getElementById('bt-attach-product-select');
 		var varWrap = document.getElementById('bt-attach-variation-wrap');
@@ -1052,6 +1060,9 @@
 				prodSelect.innerHTML = '<option value="">Searching store…</option>';
 			}
 			ajax('breaktopup_search_wc_products', { term: term || '' }).then(function (resp) {
+				if (token !== modalToken) {
+					return;
+				}
 				if (!resp || !resp.success) {
 					if (prodSelect) {
 						prodSelect.innerHTML = '<option value="">Failed to load store products</option>';
@@ -1083,7 +1094,7 @@
 
 		loadStoreProducts('');
 
-		bodyEl.addEventListener('click', function (e) {
+		wrapEl.addEventListener('click', function (e) {
 			var tabBtn = e.target && e.target.closest ? e.target.closest('.breaktopup-modal-tab-btn') : null;
 			if (tabBtn) {
 				var targetTab = tabBtn.getAttribute('data-modal-tab');
@@ -1172,6 +1183,9 @@
 				if (varWrap) varWrap.removeAttribute('hidden');
 				varSelect.innerHTML = '<option value="">Loading variations…</option>';
 				ajax('breaktopup_get_wc_variations', { wc_product_id: id }).then(function (resp) {
+					if (token !== modalToken) {
+						return;
+					}
 					if (!resp || !resp.success) {
 						varSelect.innerHTML = '<option value="">Could not load variations</option>';
 						return;
@@ -1209,10 +1223,16 @@
 			'<div id="breaktopup-modal-status" class="breaktopup-result" aria-live="polite"></div>'
 		);
 
+		var token = modalToken;
+		var autoMatchSeq = 0;
+
 		Promise.all([
 			ajax('breaktopup_preview_game_match', { game_id: gameId }),
 			ajax('breaktopup_search_wc_products', { type: 'variable' })
 		]).then(function (results) {
+			if (token !== modalToken) {
+				return;
+			}
 			var previewResp = results[0];
 			var wcResp = results[1];
 			var loadEl = document.getElementById('bt-game-modal-loading');
@@ -1290,12 +1310,16 @@
 			var matchWrap = document.getElementById('bt-game-automatch-wrap');
 
 			function renderAutoMatch(wcId) {
+				var seq = ++autoMatchSeq;
 				if (!wcId) {
 					matchWrap.innerHTML = '<p class="breaktopup-muted">Choose a variable product above to auto-match variations.</p>';
 					return;
 				}
 				matchWrap.innerHTML = loadingHtml('Auto-matching variations…');
 				ajax('breaktopup_preview_game_match', { game_id: gameId, wc_parent_id: wcId }).then(function (mResp) {
+					if (token !== modalToken || seq !== autoMatchSeq) {
+						return;
+					}
 					if (!mResp || !mResp.success) {
 						matchWrap.innerHTML = renderErrorHtml(mResp, 'Auto-match failed.');
 						return;
@@ -1902,7 +1926,7 @@
 		retry: {
 			action: 'breaktopup_retry_item',
 			label: 'Working…',
-			confirm: null
+			confirm: 'Retry this BreakTopup item? This may spend wallet balance if a new orderid is issued.'
 		},
 		submit: {
 			action: 'breaktopup_submit_item_now',

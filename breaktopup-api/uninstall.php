@@ -22,8 +22,38 @@ if ( ! function_exists( 'breaktopup_uninstall_delete_dir' ) ) {
 	 * @return void
 	 */
 	function breaktopup_uninstall_delete_dir( $dir ) {
-		if ( ! is_string( $dir ) || '' === $dir || ! is_dir( $dir ) ) {
+		if ( ! is_string( $dir ) || '' === $dir ) {
 			return;
+		}
+
+		if ( is_link( $dir ) ) {
+			@unlink( $dir );
+			return;
+		}
+
+		if ( ! is_dir( $dir ) ) {
+			return;
+		}
+
+		$real_dir = realpath( $dir );
+		if ( false === $real_dir ) {
+			return;
+		}
+
+		if ( function_exists( 'wp_upload_dir' ) ) {
+			$uploads = wp_upload_dir();
+			if ( ! is_array( $uploads ) || ! empty( $uploads['error'] ) || empty( $uploads['basedir'] ) ) {
+				return;
+			}
+			$real_base = realpath( $uploads['basedir'] );
+			if ( false === $real_base ) {
+				return;
+			}
+			$expected = rtrim( str_replace( '\\', '/', $real_base ), '/' ) . '/breaktopup-logs';
+			$actual   = rtrim( str_replace( '\\', '/', $real_dir ), '/' );
+			if ( $actual !== $expected ) {
+				return;
+			}
 		}
 
 		try {
@@ -78,6 +108,7 @@ if ( ! function_exists( 'breaktopup_uninstall_cleanup_site' ) ) {
 			'breaktopup_poll_order',
 			'breaktopup_apply_order_update',
 			'breaktopup_forward_webhook',
+			'breaktopup_retry_awaiting_balance',
 		);
 
 		foreach ( $hooks as $hook ) {
@@ -128,19 +159,72 @@ if ( ! function_exists( 'breaktopup_uninstall_cleanup_site' ) ) {
 
 		// Optionally delete WooCommerce order and item meta (_bt_*).
 		if ( $delete_order_meta ) {
-			$meta_like = $wpdb->esc_like( '_bt_' ) . '%';
-
-			$postmeta_keys = $wpdb->get_col(
-				$wpdb->prepare(
-					"SELECT DISTINCT meta_key FROM {$wpdb->postmeta} WHERE meta_key LIKE %s {$escape}",
-					$meta_like
-				)
+			$allowed_meta_keys = array(
+				'_bt_404_count',
+				'_bt_amount',
+				'_bt_attempt_count',
+				'_bt_auto_price',
+				'_bt_auto_reprice_count',
+				'_bt_auto_stock',
+				'_bt_availability',
+				'_bt_cart_key',
+				'_bt_charname',
+				'_bt_codes_json',
+				'_bt_cost_usd',
+				'_bt_delivery',
+				'_bt_expected_price',
+				'_bt_first_404_at',
+				'_bt_game_id',
+				'_bt_game_id_snapshot',
+				'_bt_has_items',
+				'_bt_image_url',
+				'_bt_last_checked_at',
+				'_bt_last_error_code',
+				'_bt_last_error_message',
+				'_bt_last_event_at',
+				'_bt_last_http_status',
+				'_bt_last_price_sync',
+				'_bt_last_sync_at',
+				'_bt_manual_404_count',
+				'_bt_manual_price',
+				'_bt_max_quantity',
+				'_bt_new_cost_usd',
+				'_bt_old_cost_usd',
+				'_bt_orderid',
+				'_bt_pack_id',
+				'_bt_player_email',
+				'_bt_poll_count',
+				'_bt_prices_at',
+				'_bt_product_id',
+				'_bt_product_name',
+				'_bt_reference',
+				'_bt_refund_note_added',
+				'_bt_refunded_amount',
+				'_bt_remote_id',
+				'_bt_remote_message',
+				'_bt_requires_charname',
+				'_bt_requires_player_email',
+				'_bt_requires_userid',
+				'_bt_requires_zoneid',
+				'_bt_review_reason',
+				'_bt_review_resolved',
+				'_bt_sell_price_bdt',
+				'_bt_servers_json',
+				'_bt_stale',
+				'_bt_status',
+				'_bt_submitted_at',
+				'_bt_updated_at_remote',
+				'_bt_usdt_rate_used',
+				'_bt_user_id_label',
+				'_bt_userid',
+				'_bt_username',
+				'_bt_zoneid',
 			);
-			if ( is_array( $postmeta_keys ) ) {
-				foreach ( $postmeta_keys as $meta_key ) {
-					$wpdb->delete( $wpdb->postmeta, array( 'meta_key' => $meta_key ), array( '%s' ) );
-				}
-			}
+			$placeholders      = implode( ', ', array_fill( 0, count( $allowed_meta_keys ), '%s' ) );
+
+			$post_sql = "DELETE pm FROM {$wpdb->postmeta} pm INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.post_type IN ('product', 'product_variation', 'shop_order') AND pm.meta_key IN ({$placeholders})";
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Placeholders are prepared below.
+			$wpdb->query( $wpdb->prepare( $post_sql, $allowed_meta_keys ) );
 
 			$itemmeta_table = $wpdb->prefix . 'woocommerce_order_itemmeta';
 			$table_exists   = $wpdb->get_var(
@@ -150,17 +234,9 @@ if ( ! function_exists( 'breaktopup_uninstall_cleanup_site' ) ) {
 				)
 			);
 			if ( $table_exists === $itemmeta_table ) {
-				$itemmeta_keys = $wpdb->get_col(
-					$wpdb->prepare(
-						"SELECT DISTINCT meta_key FROM {$itemmeta_table} WHERE meta_key LIKE %s {$escape}",
-						$meta_like
-					)
-				);
-				if ( is_array( $itemmeta_keys ) ) {
-					foreach ( $itemmeta_keys as $meta_key ) {
-						$wpdb->delete( $itemmeta_table, array( 'meta_key' => $meta_key ), array( '%s' ) );
-					}
-				}
+				$item_sql = "DELETE FROM {$itemmeta_table} WHERE meta_key IN ({$placeholders})";
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Placeholders are prepared below.
+				$wpdb->query( $wpdb->prepare( $item_sql, $allowed_meta_keys ) );
 			}
 
 			// Also clean HPOS order meta table when present.
@@ -172,22 +248,10 @@ if ( ! function_exists( 'breaktopup_uninstall_cleanup_site' ) ) {
 				)
 			);
 			if ( $hpos_exists === $hpos_meta_table ) {
-				$hpos_keys = $wpdb->get_col(
-					$wpdb->prepare(
-						"SELECT DISTINCT meta_key FROM {$hpos_meta_table} WHERE meta_key LIKE %s {$escape}",
-						$meta_like
-					)
-				);
-				if ( is_array( $hpos_keys ) ) {
-					foreach ( $hpos_keys as $meta_key ) {
-						$wpdb->delete( $hpos_meta_table, array( 'meta_key' => $meta_key ), array( '%s' ) );
-					}
-				}
+				$hpos_sql = "DELETE FROM {$hpos_meta_table} WHERE meta_key IN ({$placeholders})";
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Placeholders are prepared below.
+				$wpdb->query( $wpdb->prepare( $hpos_sql, $allowed_meta_keys ) );
 			}
-		}
-
-		if ( function_exists( 'wp_cache_flush' ) ) {
-			wp_cache_flush();
 		}
 	}
 }
@@ -199,6 +263,8 @@ if ( ! function_exists( 'breaktopup_uninstall_run' ) ) {
 	 * @return void
 	 */
 	function breaktopup_uninstall_run() {
+		global $wpdb;
+
 		if ( is_multisite() && function_exists( 'get_sites' ) ) {
 			$site_ids = get_sites(
 				array(
@@ -213,11 +279,32 @@ if ( ! function_exists( 'breaktopup_uninstall_run' ) ) {
 					breaktopup_uninstall_cleanup_site();
 					restore_current_blog();
 				}
-				return;
+			} else {
+				breaktopup_uninstall_cleanup_site();
 			}
+
+			if ( isset( $wpdb ) && is_object( $wpdb ) && ! empty( $wpdb->sitemeta ) ) {
+				$escape   = "ESCAPE '\\\\'";
+				$patterns = array(
+					$wpdb->esc_like( '_site_transient_breaktopup_' ) . '%',
+					$wpdb->esc_like( '_site_transient_timeout_breaktopup_' ) . '%',
+				);
+				$sql      = "DELETE FROM {$wpdb->sitemeta} WHERE meta_key LIKE %s {$escape} OR meta_key LIKE %s {$escape}";
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Placeholders are prepared below.
+				$wpdb->query( $wpdb->prepare( $sql, $patterns ) );
+			}
+
+			if ( function_exists( 'wp_cache_flush' ) ) {
+				wp_cache_flush();
+			}
+			return;
 		}
 
 		breaktopup_uninstall_cleanup_site();
+
+		if ( function_exists( 'wp_cache_flush' ) ) {
+			wp_cache_flush();
+		}
 	}
 }
 

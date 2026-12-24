@@ -17,11 +17,14 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 class Breaktopup_API {
 
-	const DEFAULT_BASE          = 'https://breaktopup.com/api/v1';
-	const DEFAULT_TIMEOUT       = 30;
-	const MIN_ORDER_TIMEOUT     = 190;
-	const DEFAULT_ORDER_TIMEOUT = 200;
-	const MAX_RETRY_AFTER       = 86400;
+	const DEFAULT_BASE           = 'https://breaktopup.com/api/v1';
+	const DEFAULT_TIMEOUT        = 30;
+	const MIN_ORDER_TIMEOUT      = 190;
+	const DEFAULT_ORDER_TIMEOUT  = 200;
+	const MAX_ORDER_TIMEOUT      = 300;
+	const MAX_NON_ORDER_TIMEOUT  = 60;
+	const MAX_RESPONSE_BYTES     = 5242880;
+	const MAX_RETRY_AFTER        = 86400;
 
 	/**
 	 * Singleton instance.
@@ -77,61 +80,112 @@ class Breaktopup_API {
 		$default = ( defined( 'BREAKTOPUP_API_BASE' ) && BREAKTOPUP_API_BASE ) ? (string) BREAKTOPUP_API_BASE : self::DEFAULT_BASE;
 		$base    = $default;
 
-		$option = get_option( 'breaktopup_api_base', '' );
-		if ( is_string( $option ) && '' !== trim( $option ) ) {
-			$base = trim( $option );
+		$allow_override = ( defined( 'BREAKTOPUP_ALLOW_API_BASE_OVERRIDE' ) && BREAKTOPUP_ALLOW_API_BASE_OVERRIDE );
+		if ( $allow_override ) {
+			$option = get_option( 'breaktopup_api_base', '' );
+			if ( is_string( $option ) && '' !== trim( $option ) ) {
+				$base = trim( $option );
+			}
 		}
 
 		$base = rtrim( trim( $base ), '/' );
-		if ( '' === $base ) {
-			$base = rtrim( self::DEFAULT_BASE, '/' );
+		if ( '' === $base || preg_match( '/[\x00-\x1F\x7F]/', $base ) ) {
+			return rtrim( self::DEFAULT_BASE, '/' );
 		}
 
-		// Enforce HTTPS so x-api-key is never transmitted in plaintext (opt-in filter for local dev).
-		$scheme         = strtolower( (string) parse_url( $base, PHP_URL_SCHEME ) );
-		$allow_insecure = function_exists( 'apply_filters' ) ? (bool) apply_filters( 'breaktopup_allow_insecure_http', false, $base ) : false;
+		$parts = parse_url( $base );
+		if ( ! is_array( $parts ) || empty( $parts['host'] ) ) {
+			return rtrim( self::DEFAULT_BASE, '/' );
+		}
+
+		if ( isset( $parts['user'] ) || isset( $parts['pass'] ) || isset( $parts['query'] ) || isset( $parts['fragment'] ) ) {
+			return rtrim( self::DEFAULT_BASE, '/' );
+		}
+
+		// Enforce HTTPS so x-api-key is never transmitted in plaintext (opt-in constant/filter for local dev).
+		$scheme         = isset( $parts['scheme'] ) ? strtolower( (string) $parts['scheme'] ) : '';
+		$allow_insecure = ( defined( 'BREAKTOPUP_ALLOW_INSECURE_HTTP' ) && BREAKTOPUP_ALLOW_INSECURE_HTTP )
+			|| ( function_exists( 'apply_filters' ) && (bool) apply_filters( 'breaktopup_allow_insecure_http', false, $base ) );
 		if ( 'https' !== $scheme && ! ( 'http' === $scheme && $allow_insecure ) ) {
-			$base = rtrim( self::DEFAULT_BASE, '/' );
+			return rtrim( self::DEFAULT_BASE, '/' );
+		}
+
+		$host          = strtolower( (string) $parts['host'] );
+		$allowed_hosts = array( 'breaktopup.com' );
+		if ( function_exists( 'apply_filters' ) ) {
+			$filtered = apply_filters( 'breaktopup_allowed_api_hosts', $allowed_hosts, $base );
+			if ( is_array( $filtered ) ) {
+				$allowed_hosts = array_filter(
+					array_map(
+						static function ( $item ) {
+							return is_string( $item ) ? strtolower( trim( $item ) ) : '';
+						},
+						$filtered
+					)
+				);
+			}
+		}
+		if ( ! in_array( $host, $allowed_hosts, true ) ) {
+			return rtrim( self::DEFAULT_BASE, '/' );
 		}
 
 		return $base;
 	}
 
 	/**
-	 * Remaining seconds of global HTTP 429 cooldown, or 0 if clear.
+	 * Normalize a rate-limit cooldown scope.
 	 *
+	 * @param string $scope Endpoint scope (orders, catalog, check_player).
+	 * @return string
+	 */
+	protected static function normalize_cooldown_scope( $scope ) {
+		$scope = is_string( $scope ) ? strtolower( trim( $scope ) ) : 'orders';
+		if ( ! in_array( $scope, array( 'orders', 'catalog', 'check_player' ), true ) ) {
+			return 'orders';
+		}
+		return $scope;
+	}
+
+	/**
+	 * Remaining seconds of HTTP 429 cooldown for an endpoint class, or 0 if clear.
+	 *
+	 * @param string $scope Endpoint scope (orders, catalog, check_player).
 	 * @return int
 	 */
-	public static function get_rate_limit_cooldown_remaining() {
+	public static function get_rate_limit_cooldown_remaining( $scope = 'orders' ) {
 		if ( ! function_exists( 'get_transient' ) ) {
 			return 0;
 		}
-		$until = (int) get_transient( 'breaktopup_rate_limit_until' );
+		$scope = self::normalize_cooldown_scope( $scope );
+		$until = (int) get_transient( 'breaktopup_rate_limit_until_' . $scope );
 		$rem   = $until - time();
 		return $rem > 0 ? $rem : 0;
 	}
 
 	/**
-	 * Record a short global HTTP 429 cooldown shared across workers.
+	 * Record a short HTTP 429 cooldown shared across workers, scoped by endpoint class.
 	 *
 	 * @param int|null $retry_after Seconds from Retry-After header (nullable).
+	 * @param string   $scope       Endpoint scope (orders, catalog, check_player).
 	 * @return void
 	 */
-	public static function set_rate_limit_cooldown( $retry_after = null ) {
+	public static function set_rate_limit_cooldown( $retry_after = null, $scope = 'orders' ) {
 		if ( ! function_exists( 'set_transient' ) ) {
 			return;
 		}
+		$scope   = self::normalize_cooldown_scope( $scope );
+		$key     = 'breaktopup_rate_limit_until_' . $scope;
 		$seconds = ( null !== $retry_after && (int) $retry_after > 0 ) ? (int) $retry_after : 10;
 		$seconds = max( 5, min( 300, $seconds ) );
 		$until   = time() + $seconds;
-		$current = function_exists( 'get_transient' ) ? (int) get_transient( 'breaktopup_rate_limit_until' ) : 0;
+		$current = function_exists( 'get_transient' ) ? (int) get_transient( $key ) : 0;
 		if ( $until > $current ) {
-			set_transient( 'breaktopup_rate_limit_until', $until, $seconds );
+			set_transient( $key, $until, $seconds );
 		}
 	}
 
 	/**
-	 * Order creation timeout in seconds (default 200, never below 190).
+	 * Order creation timeout in seconds (default 200, bounded 190..300).
 	 *
 	 * @return int
 	 */
@@ -140,7 +194,7 @@ class Breaktopup_API {
 		if ( $timeout <= 0 ) {
 			$timeout = self::DEFAULT_ORDER_TIMEOUT;
 		}
-		return max( self::MIN_ORDER_TIMEOUT, $timeout );
+		return min( self::MAX_ORDER_TIMEOUT, max( self::MIN_ORDER_TIMEOUT, $timeout ) );
 	}
 
 	/**
@@ -162,11 +216,25 @@ class Breaktopup_API {
 			$method = 'GET';
 		}
 
+		if ( ! in_array( $method, array( 'GET', 'POST', 'PUT', 'PATCH', 'DELETE' ), true ) ) {
+			return $this->error_result( 0, 'Unsupported HTTP method.' );
+		}
+
 		$raw_path = '/' . ltrim( (string) $path, '/' );
+		if (
+			preg_match( '/[\x00-\x1F\x7F]/', $raw_path )
+			|| false !== strpos( $raw_path, '#' )
+			|| false !== strpos( $raw_path, '\\' )
+		) {
+			return $this->error_result( 0, 'Invalid API request path.' );
+		}
 
 		$log_path = strtok( $raw_path, '?' );
 		if ( ! is_string( $log_path ) || '' === $log_path ) {
 			$log_path = $raw_path;
+		}
+		if ( preg_match( '#(^|/)\.\.(/|$)#', $log_path ) ) {
+			return $this->error_result( 0, 'Invalid API request path.' );
 		}
 
 		$is_order_create = ( 'POST' === $method && preg_match( '#^/order/?$#', $log_path ) );
@@ -175,7 +243,10 @@ class Breaktopup_API {
 		$force_log       = ! empty( $args['log'] );
 
 		try {
-			if ( ! function_exists( 'wp_remote_request' ) ) {
+			$request_fn = function_exists( 'wp_safe_remote_request' )
+				? 'wp_safe_remote_request'
+				: ( function_exists( 'wp_remote_request' ) ? 'wp_remote_request' : '' );
+			if ( '' === $request_fn ) {
 				return $this->error_result( 0, 'WordPress HTTP API is unavailable.' );
 			}
 
@@ -189,10 +260,13 @@ class Breaktopup_API {
 			}
 
 			$request_args = array(
-				'method'    => $method,
-				'headers'   => $headers,
-				'timeout'   => $timeout,
-				'sslverify' => true,
+				'method'              => $method,
+				'headers'             => $headers,
+				'timeout'             => $timeout,
+				'redirection'         => 0,
+				'reject_unsafe_urls'  => true,
+				'limit_response_size' => self::MAX_RESPONSE_BYTES,
+				'sslverify'           => true,
 			);
 
 			if ( null !== $body ) {
@@ -205,7 +279,7 @@ class Breaktopup_API {
 				$request_args['body'] = $encoded;
 			}
 
-			$response = wp_remote_request( $url, $request_args );
+			$response = $request_fn( $url, $request_args );
 
 			if ( is_wp_error( $response ) ) {
 				$message = (string) $response->get_error_message();
@@ -233,7 +307,8 @@ class Breaktopup_API {
 
 			$code = null;
 			if ( is_array( $data ) && isset( $data['code'] ) && is_scalar( $data['code'] ) ) {
-				$candidate = trim( (string) $data['code'] );
+				$candidate = preg_replace( '/[^A-Za-z0-9_.:-]/', '', trim( (string) $data['code'] ) );
+				$candidate = is_string( $candidate ) ? substr( $candidate, 0, 64 ) : '';
 				if ( '' !== $candidate ) {
 					$code = $candidate;
 				}
@@ -300,7 +375,18 @@ class Breaktopup_API {
 	 * @return array Normalized result.
 	 */
 	public function get_game( $game_id ) {
-		return $this->request( 'GET', '/games/' . rawurlencode( (string) $game_id ) );
+		$id = trim( (string) $game_id );
+		if (
+			'' === $id
+			|| '.' === $id
+			|| '..' === $id
+			|| false !== strpos( $id, '/' )
+			|| false !== strpos( $id, '\\' )
+			|| preg_match( '/[\x00-\x1F\x7F]/', $id )
+		) {
+			return $this->error_result( 0, 'Invalid game ID.' );
+		}
+		return $this->request( 'GET', '/games/' . rawurlencode( $id ) );
 	}
 
 	/**
@@ -310,7 +396,7 @@ class Breaktopup_API {
 	 * @return array Normalized result.
 	 */
 	public function check_player( $payload ) {
-		return $this->request( 'POST', '/check-player', $payload );
+		return $this->request( 'POST', '/check-player', $payload, array( 'redact' => true ) );
 	}
 
 	/**
@@ -324,7 +410,10 @@ class Breaktopup_API {
 			'POST',
 			'/order',
 			$payload,
-			array( 'timeout' => $this->get_order_timeout() )
+			array(
+				'timeout' => $this->get_order_timeout(),
+				'redact'  => true,
+			)
 		);
 	}
 
@@ -335,7 +424,18 @@ class Breaktopup_API {
 	 * @return array Normalized result.
 	 */
 	public function get_order( $orderid ) {
-		return $this->request( 'GET', '/order/' . rawurlencode( (string) $orderid ) );
+		$id = trim( (string) $orderid );
+		if (
+			'' === $id
+			|| '.' === $id
+			|| '..' === $id
+			|| false !== strpos( $id, '/' )
+			|| false !== strpos( $id, '\\' )
+			|| preg_match( '/[\x00-\x1F\x7F]/', $id )
+		) {
+			return $this->error_result( 0, 'Invalid order ID.' );
+		}
+		return $this->request( 'GET', '/order/' . rawurlencode( $id ), null, array( 'redact' => true ) );
 	}
 
 	/**
@@ -431,11 +531,12 @@ class Breaktopup_API {
 			if ( $timeout <= 0 ) {
 				$timeout = $this->get_order_timeout();
 			}
-			return max( self::MIN_ORDER_TIMEOUT, $timeout );
+			return min( self::MAX_ORDER_TIMEOUT, max( self::MIN_ORDER_TIMEOUT, $timeout ) );
 		}
 
 		$timeout = isset( $args['timeout'] ) ? (int) $args['timeout'] : self::DEFAULT_TIMEOUT;
-		return $timeout > 0 ? $timeout : self::DEFAULT_TIMEOUT;
+		$timeout = $timeout > 0 ? $timeout : self::DEFAULT_TIMEOUT;
+		return min( self::MAX_NON_ORDER_TIMEOUT, $timeout );
 	}
 
 	/**
@@ -524,7 +625,11 @@ class Breaktopup_API {
 		}
 
 		if ( is_numeric( $value ) ) {
-			$seconds = (int) ceil( (float) $value );
+			$float_val = (float) $value;
+			if ( ! is_finite( $float_val ) ) {
+				return null;
+			}
+			$seconds = (int) ceil( $float_val );
 		} else {
 			$timestamp = strtotime( $value );
 			if ( false === $timestamp ) {
@@ -585,7 +690,14 @@ class Breaktopup_API {
 	 */
 	protected function finalize( $result, $method, $log_path, $timeout, $redact, $force_log ) {
 		if ( isset( $result['status'] ) && 429 === (int) $result['status'] ) {
-			self::set_rate_limit_cooldown( isset( $result['retry_after'] ) ? $result['retry_after'] : null );
+			if ( preg_match( '#^/check-player(/|$)#', $log_path ) ) {
+				$scope = 'check_player';
+			} elseif ( preg_match( '#^/order(/|$)#', $log_path ) ) {
+				$scope = 'orders';
+			} else {
+				$scope = 'catalog';
+			}
+			self::set_rate_limit_cooldown( isset( $result['retry_after'] ) ? $result['retry_after'] : null, $scope );
 		}
 
 		if ( ( ! $result['ok'] || $force_log ) && class_exists( 'Breaktopup_Logger' ) && method_exists( 'Breaktopup_Logger', 'log' ) ) {

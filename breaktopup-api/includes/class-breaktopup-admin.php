@@ -452,6 +452,12 @@ class Breaktopup_Admin {
 			return;
 		}
 
+		$order_id = method_exists( $order, 'get_id' ) ? (int) $order->get_id() : 0;
+		if ( $order_id > 0 && ! current_user_can( 'edit_shop_order', $order_id ) && ! current_user_can( 'edit_post', $order_id ) ) {
+			echo '<p class="breaktopup-muted">You do not have permission to view this order.</p>';
+			return;
+		}
+
 		$items = array();
 		foreach ( $this->get_order_items_safe( $order ) as $item_id => $item ) {
 			if ( $this->is_bt_item( $item ) ) {
@@ -654,10 +660,16 @@ class Breaktopup_Admin {
 		if ( is_array( $raw ) ) {
 			$decoded = $raw;
 		} elseif ( is_string( $raw ) && '' !== trim( $raw ) ) {
-			$decoded = json_decode( $raw, true );
+			if ( strlen( $raw ) > 65536 ) {
+				return array();
+			}
+			$decoded = json_decode( $raw, true, 4 );
 			if ( is_string( $decoded ) ) {
+				if ( strlen( $decoded ) > 65536 ) {
+					return array();
+				}
 				// In case the JSON was double-encoded.
-				$decoded = json_decode( $decoded, true );
+				$decoded = json_decode( $decoded, true, 4 );
 			}
 		} else {
 			return array();
@@ -669,6 +681,9 @@ class Breaktopup_Admin {
 
 		$codes = array();
 		foreach ( $decoded as $code ) {
+			if ( count( $codes ) >= 500 ) {
+				break;
+			}
 			if ( is_string( $code ) || is_int( $code ) || is_float( $code ) ) {
 				$code = trim( (string) $code );
 				if ( '' !== $code ) {
@@ -832,6 +847,10 @@ class Breaktopup_Admin {
 
 		if ( $order_id <= 0 || $item_id <= 0 ) {
 			wp_send_json_error( array( 'message' => 'Missing or invalid order ID or item ID.' ), 400 );
+		}
+
+		if ( ! current_user_can( 'edit_shop_order', $order_id ) && ! current_user_can( 'edit_post', $order_id ) ) {
+			wp_send_json_error( array( 'message' => 'You do not have permission to manage this order.' ), 403 );
 		}
 
 		if ( ! function_exists( 'wc_get_order' ) ) {

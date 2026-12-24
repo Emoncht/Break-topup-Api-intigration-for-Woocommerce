@@ -2,6 +2,11 @@
 (function () {
 	'use strict';
 
+	if (window.__breaktopupFrontendJsLoaded) {
+		return;
+	}
+	window.__breaktopupFrontendJsLoaded = true;
+
 	function findResult(btn) {
 		var wrapper = btn.closest ? btn.closest('.breaktopup-fields') : null;
 		if (wrapper) {
@@ -22,7 +27,7 @@
 	}
 
 	function fieldValue(form, name) {
-		var el = form.querySelector('[name="' + name + '"]');
+		var el = (form && form.elements && form.elements[name]) ? form.elements[name] : null;
 		if (!el) {
 			return '';
 		}
@@ -55,7 +60,7 @@
 
 		if (!userid) {
 			setResult(result, 'error', 'Please enter your player ID first.');
-			var input = form.querySelector('[name="breaktopup_userid"]');
+			var input = (form && form.elements && form.elements.breaktopup_userid) ? form.elements.breaktopup_userid : null;
 			if (input && input.focus) {
 				input.focus();
 			}
@@ -140,14 +145,24 @@
 				if (!variation || typeof variation !== 'object') {
 					return;
 				}
-				if (btn && variation.bt_product_id) {
-					btn.setAttribute('data-product-id', String(variation.bt_product_id));
+				if (btn) {
+					if (variation.bt_product_id) {
+						btn.setAttribute('data-product-id', String(variation.bt_product_id));
+					} else {
+						btn.setAttribute('data-product-id', origPid);
+					}
 				}
-				if (qty && variation.bt_max_quantity) {
-					qty.setAttribute('max', String(variation.bt_max_quantity));
-					var val = parseInt(qty.value, 10);
-					if (val > variation.bt_max_quantity) {
-						qty.value = String(variation.bt_max_quantity);
+				if (qty) {
+					if (variation.bt_max_quantity) {
+						qty.setAttribute('max', String(variation.bt_max_quantity));
+						var val = parseInt(qty.value, 10);
+						if (val > variation.bt_max_quantity) {
+							qty.value = String(variation.bt_max_quantity);
+						}
+					} else if (origMax !== null && origMax !== '') {
+						qty.setAttribute('max', origMax);
+					} else {
+						qty.removeAttribute('max');
 					}
 				}
 			});
