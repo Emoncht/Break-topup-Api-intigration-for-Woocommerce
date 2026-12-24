@@ -1,0 +1,371 @@
+<?php
+/**
+ * BreakTopup Name Check — public player-check AJAX for the product page and
+ * admin helper methods for the /name-check* endpoints.
+ *
+ * @package BreakTopup_API
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+class Breaktopup_Namecheck {
+
+	const RL_MAX_CHECKS  = 10;
+	const RL_WINDOW_SECS = 60;
+
+	/** @var Breaktopup_Namecheck|null */
+	private static $instance = null;
+
+	public static function instance() {
+		if ( is_null( self::$instance ) ) {
+			self::$instance = new self();
+		}
+		return self::$instance;
+	}
+
+	private function __construct() {
+		add_action( 'wp_ajax_breaktopup_check_player', array( $this, 'ajax_check_player' ) );
+		add_action( 'wp_ajax_nopriv_breaktopup_check_player', array( $this, 'ajax_check_player' ) );
+	}
+
+	// ==================================================================
+	// Helpers
+	// ==================================================================
+
+	private function api() {
+		return class_exists( 'Breaktopup_API' ) ? Breaktopup_API::instance() : null;
+	}
+
+	private function log( $level, $message, $context = array() ) {
+		if ( class_exists( 'Breaktopup_Logger' ) && method_exists( 'Breaktopup_Logger', 'log' ) ) {
+			Breaktopup_Logger::log( $level, $message, $context );
+		}
+	}
+
+	private function normalized_error( $code, $message, $status = 0 ) {
+		return array(
+			'ok'          => false,
+			'status'      => (int) $status,
+			'data'        => null,
+			'code'        => (string) $code,
+			'message'     => (string) $message,
+			'retry_after' => null,
+			'headers'     => array(),
+			'raw'         => '',
+		);
+	}
+
+	private function normalize_response( $result ) {
+		$defaults = array(
+			'ok'          => false,
+			'status'      => 0,
+			'data'        => null,
+			'code'        => null,
+			'message'     => '',
+			'retry_after' => null,
+			'headers'     => array(),
+			'raw'         => '',
+		);
+		if ( ! is_array( $result ) ) {
+			$defaults['message'] = 'Unexpected API response.';
+			return $defaults;
+		}
+		$out = array_merge( $defaults, array_intersect_key( $result, $defaults ) );
+
+		$out['ok']          = (bool) $out['ok'];
+		$out['status']      = (int) $out['status'];
+		$out['data']        = is_array( $out['data'] ) ? $out['data'] : null;
+		$out['code']        = ( null === $out['code'] || '' === $out['code'] ) ? null : (string) $out['code'];
+		$out['message']     = is_scalar( $out['message'] ) ? (string) $out['message'] : '';
+		$out['retry_after'] = ( null === $out['retry_after'] || '' === $out['retry_after'] ) ? null : (int) $out['retry_after'];
+		$out['headers']     = is_array( $out['headers'] ) ? $out['headers'] : array();
+		$out['raw']         = is_scalar( $out['raw'] ) ? (string) $out['raw'] : '';
+
+		return $out;
+	}
+
+	private function request( $method, $path, $body = null ) {
+		$api = $this->api();
+		if ( ! $api ) {
+			return $this->normalized_error( 'api_unavailable', 'API client is not available.', 0 );
+		}
+		return $this->normalize_response( $api->request( $method, $path, $body ) );
+	}
+
+	private function clean_text( $raw, $max = 60 ) {
+		$value = is_scalar( $raw ) ? (string) $raw : '';
+		$value = preg_replace( '/[\x00-\x1F\x7F]|[\x{200B}-\x{200D}\x{FEFF}]/u', '', $value );
+		$value = trim( sanitize_text_field( $value ) );
+		$len   = function_exists( 'mb_strlen' ) ? mb_strlen( $value ) : strlen( $value );
+		if ( $len > $max ) {
+			$value = function_exists( 'mb_substr' ) ? mb_substr( $value, 0, $max ) : substr( $value, 0, $max );
+		}
+		return $value;
+	}
+
+	private function sanitize_product_id( $raw ) {
+		return strtoupper( preg_replace( '/[^A-Za-z0-9]/', '', (string) $raw ) );
+	}
+
+	private function has_invisible_chars( $value ) {
+		$matched = preg_match( '/[\x00-\x1F\x7F]|[\x{200B}-\x{200D}]|[\x{FEFF}]/u', (string) $value );
+		return false === $matched || 1 === $matched;
+	}
+
+	private function client_ip() {
+		$ip = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
+		return '' !== $ip ? $ip : '0.0.0.0';
+	}
+
+	// ==================================================================
+	// Frontend AJAX: breaktopup_check_player
+	// ==================================================================
+
+	public function ajax_check_player() {
+		if ( ! check_ajax_referer( 'breaktopup_check_player', 'nonce', false ) ) {
+			wp_send_json_error( array( 'message' => 'Security check failed. Please reload the page and try again.' ), 403 );
+		}
+
+		if ( class_exists( 'Breaktopup_Settings' ) && method_exists( 'Breaktopup_Settings', 'instance' ) ) {
+			if ( ! Breaktopup_Settings::instance()->get( 'enable_player_check', true ) ) {
+				wp_send_json_error( array( 'message' => 'Player name check is currently disabled.' ), 403 );
+			}
+		}
+
+		$product_id = isset( $_POST['productId'] ) && is_scalar( $_POST['productId'] ) ? $this->sanitize_product_id( wp_unslash( $_POST['productId'] ) ) : '';
+		if ( ! preg_match( '/^[A-Z0-9]{5}$/', $product_id ) ) {
+			wp_send_json_error( array( 'message' => 'A valid product is required for player check.' ), 400 );
+		}
+
+		$userid_raw = isset( $_POST['userid'] ) && is_scalar( $_POST['userid'] ) ? (string) wp_unslash( $_POST['userid'] ) : '';
+		$userid_raw = trim( $userid_raw );
+		if ( '' === $userid_raw ) {
+			wp_send_json_error( array( 'message' => 'Please enter your player ID first.' ), 400 );
+		}
+		$userid_len = function_exists( 'mb_strlen' ) ? mb_strlen( $userid_raw ) : strlen( $userid_raw );
+		if ( $userid_len > 60 || false !== strpos( $userid_raw, '|' ) || $this->has_invisible_chars( $userid_raw ) ) {
+			wp_send_json_error( array( 'message' => 'Please check the player ID and try again.' ), 400 );
+		}
+		$userid = $this->clean_text( $userid_raw, 60 );
+		if ( '' === $userid ) {
+			wp_send_json_error( array( 'message' => 'Please enter your player ID first.' ), 400 );
+		}
+
+		$zoneid   = isset( $_POST['zoneid'] ) && is_scalar( $_POST['zoneid'] ) ? $this->clean_text( wp_unslash( $_POST['zoneid'] ), 60 ) : '';
+		$charname = isset( $_POST['charname'] ) && is_scalar( $_POST['charname'] ) ? $this->clean_text( wp_unslash( $_POST['charname'] ), 60 ) : '';
+
+		// Local rate limit: max 10 checks per IP per 60 seconds.
+		$rl_key = 'breaktopup_pc_rl_' . md5( $this->client_ip() );
+		$count  = (int) get_transient( $rl_key );
+		if ( $count >= self::RL_MAX_CHECKS ) {
+			wp_send_json_error( array( 'message' => 'Too many checks, try again shortly.' ), 429 );
+		}
+		set_transient( $rl_key, $count + 1, self::RL_WINDOW_SECS );
+
+		$payload = array(
+			'productId' => $product_id,
+			'userid'    => $userid,
+		);
+		if ( '' !== $zoneid ) {
+			$payload['zoneid'] = $zoneid;
+		}
+		if ( '' !== $charname ) {
+			$payload['charname'] = $charname;
+		}
+
+		$api = $this->api();
+		if ( ! $api || ! method_exists( $api, 'check_player' ) ) {
+			$this->log( 'warning', 'Name check unavailable: API client missing.', array( 'status' => 0 ) );
+			wp_send_json_error(
+				array(
+					'message' => 'Player check is temporarily unavailable. You can still add the item to your cart and continue.',
+				),
+				200
+			);
+		}
+
+		$result = $this->normalize_response( $api->check_player( $payload ) );
+		$status = (int) $result['status'];
+		$code   = null !== $result['code'] ? (string) $result['code'] : '';
+
+		if ( empty( $result['ok'] ) ) {
+			$this->log(
+				'warning',
+				'Name check request failed.',
+				array(
+					'status' => $status,
+					'code'   => $code,
+				)
+			);
+
+			if ( 429 === $status ) {
+				$message = '' !== $result['message'] ? wp_strip_all_tags( $result['message'] ) : 'Too many checks, try again shortly.';
+				$retry   = null !== $result['retry_after'] ? (int) $result['retry_after'] : 0;
+				if ( $retry > 0 && false === strpos( $message, (string) $retry ) ) {
+					$message .= ' ' . sprintf( 'Try again in %d seconds.', $retry );
+				}
+				wp_send_json_error(
+					array(
+						'message'     => $message,
+						'retry_after' => $retry,
+						'code'        => $code,
+					),
+					429
+				);
+			}
+
+			wp_send_json_error(
+				array(
+					'message' => 'Player check is temporarily unavailable. You can still add the item to your cart and continue.',
+					'code'    => $code,
+				),
+				200
+			);
+		}
+
+		$data = is_array( $result['data'] ) ? $result['data'] : array();
+
+		// Lookup not possible for this game — customer may still order.
+		if ( ! empty( $data['unavailable'] ) ) {
+			$message = ! empty( $data['message'] ) && is_scalar( $data['message'] )
+				? sanitize_text_field( (string) $data['message'] )
+				: 'Player lookup is not available for this game. Double-check the ID before ordering.';
+			wp_send_json_success(
+				array(
+					'found'     => false,
+					'available' => false,
+					'username'  => '',
+					'message'   => $message,
+				)
+			);
+		}
+
+		if ( ! empty( $data['success'] ) ) {
+			$username = isset( $data['username'] ) && is_scalar( $data['username'] ) ? sanitize_text_field( (string) $data['username'] ) : '';
+			$message  = ! empty( $data['message'] ) && is_scalar( $data['message'] ) ? sanitize_text_field( (string) $data['message'] ) : 'Player found';
+			wp_send_json_success(
+				array(
+					'found'     => true,
+					'available' => true,
+					'username'  => $username,
+					'message'   => $message,
+				)
+			);
+		}
+
+		$message = ! empty( $data['message'] ) && is_scalar( $data['message'] )
+			? sanitize_text_field( (string) $data['message'] )
+			: 'Player not found — please check the ID and try again.';
+		wp_send_json_success(
+			array(
+				'found'     => false,
+				'available' => true,
+				'username'  => '',
+				'message'   => $message,
+			)
+		);
+	}
+
+	// ==================================================================
+	// Admin helper methods — each returns the normalized API array.
+	// ==================================================================
+
+	public function get_status() {
+		return $this->request( 'GET', '/name-check' );
+	}
+
+	public function get_games() {
+		return $this->request( 'GET', '/name-check/games' );
+	}
+
+	public function get_fields( $game ) {
+		$game = $this->clean_text( $game, 100 );
+		return $this->request( 'GET', '/name-check/fields?game=' . rawurlencode( $game ) );
+	}
+
+	public function get_servers( $game ) {
+		$game = $this->clean_text( $game, 100 );
+		return $this->request( 'GET', '/name-check/servers?game=' . rawurlencode( $game ) );
+	}
+
+	public function validate( $game, $userid, $zoneid = '', $charname = '' ) {
+		$payload = array(
+			'game'   => $this->clean_text( $game, 100 ),
+			'userid' => $this->clean_text( $userid, 60 ),
+		);
+		$zoneid   = $this->clean_text( $zoneid, 60 );
+		$charname = $this->clean_text( $charname, 60 );
+		if ( '' !== $zoneid ) {
+			$payload['zoneid'] = $zoneid;
+		}
+		if ( '' !== $charname ) {
+			$payload['charname'] = $charname;
+		}
+		return $this->request( 'POST', '/name-check/validate', $payload );
+	}
+
+	public function mlbb_region( $userid, $zoneid ) {
+		$payload = array(
+			'userid' => $this->clean_text( $userid, 60 ),
+			'zoneid' => $this->clean_text( $zoneid, 60 ),
+		);
+		return $this->request( 'POST', '/name-check/mlbb-region', $payload );
+	}
+
+	public function mlbb_double_diamonds( $userid, $zoneid ) {
+		$payload = array(
+			'userid' => $this->clean_text( $userid, 60 ),
+			'zoneid' => $this->clean_text( $zoneid, 60 ),
+		);
+		return $this->request( 'POST', '/name-check/mlbb-double-diamonds', $payload );
+	}
+
+	public function roblox( $username ) {
+		$payload = array(
+			'username' => $this->clean_text( $username, 60 ),
+		);
+		return $this->request( 'POST', '/name-check/roblox', $payload );
+	}
+
+	/**
+	 * Buy name-check level 2–4. Spends wallet balance — requires explicit confirmation.
+	 *
+	 * @param int|string $level     Level to buy (2, 3 or 4).
+	 * @param bool       $confirmed Explicit confirmation flag.
+	 * @return array Normalized API result.
+	 */
+	public function buy_level( $level, $confirmed = false ) {
+		$level_int = (int) $level;
+		$valid     = is_numeric( $level ) && abs( (float) $level - $level_int ) < 0.00001 && in_array( $level_int, array( 2, 3, 4 ), true );
+		if ( ! $valid ) {
+			return $this->normalized_error( 'invalid_level', 'Level must be 2, 3 or 4.', 400 );
+		}
+
+		if ( ! $confirmed ) {
+			return array_merge(
+				$this->normalized_error( 'confirmation_required', 'Explicit confirmation required before spending wallet balance.', 0 ),
+				array(
+					'code'    => 'confirmation_required',
+					'message' => 'Explicit confirmation required before spending wallet balance.',
+				)
+			);
+		}
+
+		$this->log( 'info', 'Name check level purchase requested.', array( 'level' => $level_int ) );
+		$result = $this->request( 'POST', '/name-check/buy', array( 'level' => $level_int ) );
+		if ( empty( $result['ok'] ) ) {
+			$this->log(
+				'warning',
+				'Name check level purchase failed.',
+				array(
+					'level'  => $level_int,
+					'status' => $result['status'],
+					'code'   => $result['code'],
+				)
+			);
+		}
+		return $result;
+	}
+}

@@ -1,0 +1,171 @@
+/* BreakTopup frontend — player fields, check button, delivered codes. */
+
+.breaktopup-fields {
+	margin: 0 0 1.25em;
+	padding: 1em 1.1em;
+	border: 1px solid rgba(0, 0, 0, 0.12);
+	border-radius: 8px;
+	background: rgba(0, 0, 0, 0.015);
+	line-height: 1.45;
+}
+
+.breaktopup-fields-title {
+	margin: 0 0 0.75em;
+	font-weight: 700;
+	font-size: 1em;
+}
+
+.breaktopup-fields .breaktopup-field {
+	margin: 0 0 0.85em;
+}
+
+.breaktopup-fields .breaktopup-field:last-child {
+	margin-bottom: 0;
+}
+
+.breaktopup-fields label {
+	display: block;
+	margin: 0 0 0.3em;
+	font-weight: 600;
+}
+
+.breaktopup-fields .required {
+	color: #b32d2e;
+	font-weight: 700;
+}
+
+.breaktopup-fields .breaktopup-input {
+	width: 100%;
+	max-width: 100%;
+	box-sizing: border-box;
+	padding: 0.55em 0.7em;
+	border: 1px solid #c9c9c9;
+	border-radius: 4px;
+	font-size: 1em;
+	line-height: 1.4;
+	background-color: #fff;
+	color: inherit;
+}
+
+.breaktopup-fields .breaktopup-input:focus {
+	outline: 2px solid rgba(0, 115, 170, 0.35);
+	outline-offset: 1px;
+	border-color: #0073aa;
+}
+
+.breaktopup-check-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5em 0.75em;
+	margin-top: 0.65em;
+}
+
+.breaktopup-check-player-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 0.5em 0.95em;
+	border: 1px solid currentColor;
+	border-radius: 4px;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	font-weight: 600;
+	line-height: 1.3;
+	cursor: pointer;
+}
+
+.breaktopup-check-player-btn:hover:not(:disabled) {
+	background: rgba(0, 0, 0, 0.05);
+}
+
+.breaktopup-check-player-btn:disabled,
+.breaktopup-check-player-btn[aria-busy="true"] {
+	opacity: 0.65;
+	cursor: progress;
+}
+
+.breaktopup-check-player-result {
+	margin: 0;
+	font-size: 0.9em;
+	line-height: 1.4;
+}
+
+.breaktopup-check-player-result:empty {
+	display: none;
+}
+
+.breaktopup-check-player-result.is-loading {
+	color: #555;
+}
+
+.breaktopup-check-player-result.is-success {
+	color: #1e7e34;
+	font-weight: 600;
+}
+
+.breaktopup-check-player-result.is-error {
+	color: #b32d2e;
+	font-weight: 600;
+}
+
+.breaktopup-check-player-result.is-warning {
+	color: #8a6d00;
+	font-weight: 600;
+}
+
+/* Delivered codes: My Account, thank-you page, customer emails. */
+.breaktopup-codes {
+	margin: 1.25em 0;
+	padding: 1em 1.1em;
+	border: 1px solid rgba(0, 0, 0, 0.12);
+	border-radius: 8px;
+	background: rgba(0, 0, 0, 0.015);
+	line-height: 1.45;
+}
+
+.breaktopup-codes-title {
+	margin: 0 0 0.6em;
+	font-size: 1.05em;
+	font-weight: 700;
+}
+
+.breaktopup-codes-item + .breaktopup-codes-item {
+	margin-top: 0.85em;
+	padding-top: 0.85em;
+	border-top: 1px solid rgba(0, 0, 0, 0.1);
+}
+
+.breaktopup-codes-meta {
+	margin: 0 0 0.4em;
+}
+
+.breaktopup-codes-status {
+	font-weight: 600;
+}
+
+.breaktopup-codes-reference {
+	opacity: 0.8;
+	font-size: 0.9em;
+}
+
+.breaktopup-codes-list {
+	margin: 0.3em 0 0 1.15em;
+	padding: 0;
+	list-style: disc;
+}
+
+.breaktopup-codes-list li {
+	margin: 0.25em 0;
+}
+
+.breaktopup-codes code {
+	display: inline-block;
+	padding: 0.15em 0.45em;
+	border: 1px solid #ddd;
+	border-radius: 4px;
+	background: #fff;
+	font-size: 1em;
+	word-break: break-all;
+}

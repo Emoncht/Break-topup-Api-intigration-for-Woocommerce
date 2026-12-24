@@ -1,0 +1,1740 @@
+/* BreakTopup admin — settings page, diagnostics, name-check tools and order meta box. */
+
+/* -------------------------------------------------------------------------
+ * Layout, tabs and panels
+ * ---------------------------------------------------------------------- */
+
+.breaktopup-settings-wrap {
+	max-width: 1200px;
+	color: #1d2327;
+}
+
+.breaktopup-settings-wrap [hidden],
+.breaktopup-panel[hidden] {
+	display: none !important;
+}
+
+.breaktopup-settings-wrap .breaktopup-page-subtitle {
+	margin: 6px 0 0;
+	color: #50575e;
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.breaktopup-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 2px;
+	margin: 18px 0 0;
+	padding: 0 4px;
+	border-bottom: 1px solid #c3c4c7;
+}
+
+.breaktopup-tab {
+	appearance: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	margin: 0 0 -1px;
+	padding: 10px 14px;
+	border: 1px solid transparent;
+	border-bottom: 0;
+	border-radius: 4px 4px 0 0;
+	background: transparent;
+	color: #50575e;
+	font: inherit;
+	font-size: 13px;
+	font-weight: 500;
+	line-height: 1.3;
+	text-decoration: none;
+	cursor: pointer;
+	transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.breaktopup-tab:hover {
+	background: #f6f7f7;
+	color: #135e96;
+}
+
+.breaktopup-tab:focus {
+	outline: none;
+	box-shadow: inset 0 0 0 2px #2271b1;
+}
+
+.breaktopup-tab.is-active,
+.breaktopup-tab[aria-selected="true"] {
+	position: relative;
+	z-index: 1;
+	background: #fff;
+	border-color: #c3c4c7;
+	border-bottom-color: #fff;
+	color: #1d2327;
+	font-weight: 600;
+}
+
+.breaktopup-tab.is-active:hover,
+.breaktopup-tab[aria-selected="true"]:hover {
+	background: #fff;
+	color: #1d2327;
+}
+
+.breaktopup-panel {
+	display: none;
+	padding-top: 4px;
+}
+
+.breaktopup-panel.is-active {
+	display: block;
+}
+
+.breaktopup-settings-form {
+	margin-top: 14px;
+}
+
+/* Save bar */
+
+.breaktopup-save-bar {
+	position: sticky;
+	top: 32px;
+	z-index: 20;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px 16px;
+	margin: 0 0 16px;
+	padding: 10px 14px;
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-left: 4px solid #2271b1;
+	border-radius: 4px;
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.breaktopup-save-hint {
+	flex: 1 1 300px;
+	margin: 0;
+	color: #50575e;
+	font-size: 12px;
+	line-height: 1.45;
+}
+
+.breaktopup-save-bar .button-hero {
+	margin: 0;
+	flex: 0 0 auto;
+}
+
+/* Cards */
+
+.breaktopup-card {
+	margin: 16px 0;
+	padding: 18px 20px;
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-radius: 6px;
+	box-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+	box-sizing: border-box;
+}
+
+.breaktopup-card > h2:first-child {
+	margin: 0 0 10px;
+	padding: 0;
+	color: #1d2327;
+	font-size: 16px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.breaktopup-card h3 {
+	margin: 0 0 6px;
+	color: #1d2327;
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.breaktopup-card p {
+	font-size: 13px;
+	line-height: 1.55;
+}
+
+.breaktopup-card > p:first-of-type {
+	margin-top: 0;
+}
+
+.breaktopup-card code {
+	font-size: 12px;
+}
+
+.breaktopup-formula {
+	margin: 10px 0;
+	padding: 9px 12px;
+	background: #f6f7f7;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+	color: #2c3338;
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.breaktopup-list {
+	margin: 10px 0 0 20px;
+	padding: 0;
+	list-style: disc;
+}
+
+.breaktopup-list li {
+	margin: 5px 0;
+	color: #2c3338;
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.breaktopup-callout {
+	margin: 14px 0 0;
+	padding: 10px 12px;
+	background: #f0f6fc;
+	border: 1px solid #c5d9ed;
+	border-left: 4px solid #2271b1;
+	border-radius: 4px;
+	color: #2c3338;
+	font-size: 13px;
+	line-height: 1.55;
+}
+
+.breaktopup-callout code {
+	background: rgba(255, 255, 255, 0.65);
+}
+
+.breaktopup-muted {
+	color: #646970;
+}
+
+.breaktopup-unit {
+	display: inline-block;
+	margin: 0 4px;
+	color: #50575e;
+	font-size: 13px;
+	vertical-align: middle;
+}
+
+/* -------------------------------------------------------------------------
+ * Form tables, inputs and buttons
+ * ---------------------------------------------------------------------- */
+
+.breaktopup-settings-wrap .form-table {
+	margin: 0;
+}
+
+.breaktopup-settings-wrap .form-table > tbody > tr > th {
+	width: 220px;
+	padding: 14px 12px 14px 0;
+	color: #1d2327;
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1.45;
+	vertical-align: top;
+}
+
+.breaktopup-settings-wrap .form-table > tbody > tr > td {
+	padding: 10px 0;
+	font-size: 13px;
+	line-height: 1.55;
+	vertical-align: top;
+}
+
+.breaktopup-settings-wrap .form-table td p.description {
+	margin-top: 6px;
+	color: #50575e;
+	font-size: 12px;
+	line-height: 1.5;
+}
+
+.breaktopup-settings-wrap .form-table td p.description code {
+	font-size: 11px;
+}
+
+.breaktopup-settings-wrap input[type="text"],
+.breaktopup-settings-wrap input[type="password"],
+.breaktopup-settings-wrap input[type="url"],
+.breaktopup-settings-wrap input[type="number"],
+.breaktopup-settings-wrap input[type="email"],
+.breaktopup-settings-wrap select,
+.breaktopup-settings-wrap textarea {
+	max-width: 100%;
+	box-sizing: border-box;
+	vertical-align: middle;
+}
+
+.breaktopup-settings-wrap input[type="number"].small-text {
+	width: 100px;
+}
+
+.breaktopup-settings-wrap textarea.large-text {
+	max-width: 760px;
+	min-height: 96px;
+	resize: vertical;
+}
+
+.breaktopup-settings-wrap .regular-text {
+	max-width: 100%;
+}
+
+.breaktopup-inline-check {
+	display: inline-flex;
+	align-items: flex-start;
+	gap: 6px;
+	margin: 4px 16px 4px 0;
+	color: #2c3338;
+	font-size: 13px;
+	line-height: 1.5;
+	vertical-align: top;
+	cursor: pointer;
+}
+
+.breaktopup-settings-wrap .form-table td > .breaktopup-inline-check {
+	display: flex;
+	margin: 2px 0 8px;
+}
+
+.breaktopup-inline-check input[type="checkbox"],
+.breaktopup-inline-check input[type="radio"] {
+	flex: 0 0 auto;
+	margin: 3px 0 0;
+}
+
+.breaktopup-inline-field {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	margin: 4px 0 8px;
+}
+
+.breaktopup-inline-field label {
+	color: #1d2327;
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.breaktopup-inline-field input[type="text"] {
+	flex: 0 1 280px;
+	min-width: 180px;
+}
+
+.breaktopup-button-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	margin: 12px 0;
+}
+
+.breaktopup-button-row .button {
+	margin: 0;
+}
+
+.breaktopup-settings-wrap .button[aria-busy="true"],
+.breaktopup-settings-wrap .button:disabled {
+	opacity: 0.68;
+	cursor: progress;
+}
+
+.breaktopup-settings-wrap .button:disabled:not([aria-busy="true"]) {
+	cursor: not-allowed;
+}
+
+/* -------------------------------------------------------------------------
+ * Code, copy rows and JSON blocks
+ * ---------------------------------------------------------------------- */
+
+.breaktopup-code,
+code.breaktopup-code {
+	display: inline-block;
+	max-width: 100%;
+	padding: 3px 7px;
+	background: #f6f7f7;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+	color: #1d2327;
+	font-family: Consolas, Monaco, "Courier New", monospace;
+	font-size: 12px;
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+	word-break: break-word;
+	vertical-align: middle;
+	box-sizing: border-box;
+}
+
+.breaktopup-webhook-url {
+	white-space: normal;
+	word-break: break-all;
+}
+
+.breaktopup-log-path {
+	word-break: break-all;
+}
+
+.breaktopup-copy-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 8px;
+	margin: 4px 0;
+	max-width: 100%;
+}
+
+.breaktopup-copy-row .breaktopup-code {
+	flex: 1 1 240px;
+	min-width: 0;
+}
+
+.breaktopup-copy {
+	flex: 0 0 auto;
+	min-width: 58px;
+	white-space: nowrap;
+}
+
+.breaktopup-json-details {
+	margin-top: 10px;
+	padding-top: 8px;
+	border-top: 1px dashed #dcdcde;
+}
+
+.breaktopup-json-details > summary {
+	color: #2271b1;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.4;
+	cursor: pointer;
+	user-select: none;
+}
+
+.breaktopup-json-details > summary:hover {
+	color: #135e96;
+}
+
+.breaktopup-json {
+	margin: 8px 0 0;
+	padding: 10px 12px;
+	max-height: 280px;
+	overflow: auto;
+	background: #f6f7f7;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+	color: #1d2327;
+	font-family: Consolas, Monaco, "Courier New", monospace;
+	font-size: 12px;
+	line-height: 1.45;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	word-break: break-word;
+}
+
+/* -------------------------------------------------------------------------
+ * Results, notices and loading states
+ * ---------------------------------------------------------------------- */
+
+.breaktopup-result {
+	margin-top: 14px;
+}
+
+.breaktopup-result:empty {
+	display: none;
+}
+
+.breaktopup-result .notice,
+.breaktopup-card .breaktopup-inline-notice,
+.breaktopup-result-card .notice {
+	margin: 0 0 12px;
+	box-sizing: border-box;
+}
+
+.breaktopup-result .notice p,
+.breaktopup-inline-notice p {
+	margin: 0.5em 0;
+}
+
+.breaktopup-result > .notice:last-child,
+.breaktopup-card > .breaktopup-inline-notice:last-child {
+	margin-bottom: 0;
+}
+
+.breaktopup-error-notice .breaktopup-error-meta,
+.breaktopup-error-meta {
+	margin: 4px 0 0;
+	color: #646970;
+	font-size: 12px;
+	line-height: 1.45;
+}
+
+.breaktopup-loading {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin: 6px 0;
+	color: #50575e;
+	font-size: 13px;
+	line-height: 1.45;
+}
+
+.breaktopup-loading .spinner {
+	float: none;
+	margin: 0;
+	visibility: visible;
+}
+
+.breaktopup-result-meta {
+	margin: 0 0 8px;
+	color: #50575e;
+	font-size: 12px;
+	line-height: 1.45;
+}
+
+.breaktopup-result-section-title {
+	margin: 16px 0 6px;
+	color: #1d2327;
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.breaktopup-table-banner {
+	margin-bottom: 10px;
+}
+
+.breaktopup-table-banner:empty {
+	display: none;
+}
+
+.breaktopup-table-banner .notice {
+	margin: 0;
+}
+
+.breaktopup-import-meta {
+	margin: 4px 0 0;
+	color: #50575e;
+	font-size: 12px;
+}
+
+.breaktopup-import-link {
+	margin: 8px 0 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Data tables
+ * ---------------------------------------------------------------------- */
+
+.breaktopup-table-wrap {
+	max-width: 100%;
+	margin: 10px 0 16px;
+	overflow-x: auto;
+	-webkit-overflow-scrolling: touch;
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-radius: 4px;
+	box-sizing: border-box;
+}
+
+.breaktopup-table-wrap:last-child {
+	margin-bottom: 0;
+}
+
+.breaktopup-data-table,
+.breaktopup-table-wrap .widefat.breaktopup-data-table {
+	width: 100%;
+	margin: 0;
+	border: 0;
+	border-collapse: collapse;
+	box-shadow: none;
+	color: #2c3338;
+	font-size: 13px;
+	line-height: 1.45;
+}
+
+.breaktopup-data-table thead th,
+.breaktopup-data-table thead td {
+	padding: 9px 10px;
+	background: #f6f7f7;
+	border-bottom: 1px solid #c3c4c7;
+	color: #2c3338;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.4;
+	text-align: left;
+	vertical-align: middle;
+	white-space: nowrap;
+}
+
+.breaktopup-data-table tbody td,
+.breaktopup-data-table tbody th {
+	padding: 9px 10px;
+	border-top: 1px solid #f0f0f1;
+	color: #2c3338;
+	font-size: 13px;
+	line-height: 1.45;
+	vertical-align: middle;
+}
+
+.breaktopup-data-table tbody tr:first-child td,
+.breaktopup-data-table tbody tr:first-child th {
+	border-top: 0;
+}
+
+.breaktopup-data-table tbody tr:hover td,
+.breaktopup-data-table tbody tr:hover th {
+	background: #f6f7fb;
+}
+
+.breaktopup-data-table code {
+	padding: 2px 5px;
+	background: #f6f7f7;
+	border-radius: 3px;
+	font-size: 12px;
+	white-space: nowrap;
+}
+
+.breaktopup-data-table .button-small {
+	min-height: 26px;
+	padding: 0 8px;
+	font-size: 12px;
+	line-height: 24px;
+}
+
+.breaktopup-col-check {
+	width: 34px;
+	padding-left: 8px !important;
+	padding-right: 8px !important;
+	text-align: center !important;
+	white-space: nowrap;
+}
+
+.breaktopup-col-check input[type="checkbox"] {
+	margin: 0;
+	vertical-align: middle;
+}
+
+.breaktopup-row-actions {
+	white-space: nowrap;
+}
+
+.breaktopup-row-actions .button + .button {
+	margin-left: 4px;
+}
+
+.breaktopup-games-table {
+	min-width: 760px;
+}
+
+.breaktopup-products-table {
+	min-width: 700px;
+}
+
+.breaktopup-packs-table {
+	min-width: 600px;
+}
+
+.breaktopup-edit-link {
+	text-decoration: none;
+}
+
+/* -------------------------------------------------------------------------
+ * Summary cards, game detail and chips
+ * ---------------------------------------------------------------------- */
+
+.breaktopup-summary-grid,
+.breaktopup-flag-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+	gap: 10px;
+	margin: 12px 0;
+}
+
+.breaktopup-flag-grid {
+	gap: 8px;
+	margin: 8px 0 0;
+}
+
+.breaktopup-stat-card {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	min-width: 0;
+	padding: 9px 11px;
+	background: #f6f7f7;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+	box-sizing: border-box;
+}
+
+.breaktopup-stat-label {
+	color: #646970;
+	font-size: 11px;
+	font-weight: 600;
+	line-height: 1.3;
+	letter-spacing: 0.03em;
+	text-transform: uppercase;
+}
+
+.breaktopup-stat-value {
+	color: #1d2327;
+	font-size: 14px;
+	font-weight: 600;
+	line-height: 1.4;
+	overflow-wrap: anywhere;
+}
+
+.breaktopup-stat-value code {
+	padding: 0;
+	background: transparent;
+	border: 0;
+	font-size: 12px;
+	white-space: normal;
+	word-break: break-word;
+}
+
+.breaktopup-stat-hint {
+	color: #646970;
+	font-size: 11px;
+	line-height: 1.35;
+}
+
+.breaktopup-detail-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 8px;
+	margin-bottom: 8px;
+	padding-bottom: 8px;
+	border-bottom: 1px solid #f0f0f1;
+}
+
+.breaktopup-detail-header h3 {
+	margin: 0;
+	color: #1d2327;
+	font-size: 15px;
+	font-weight: 600;
+	line-height: 1.35;
+}
+
+.breaktopup-detail-section {
+	margin-top: 14px;
+	padding-top: 12px;
+	border-top: 1px solid #f0f0f1;
+}
+
+.breaktopup-detail-section > h4 {
+	margin: 0 0 8px;
+	color: #1d2327;
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.breaktopup-chip-list {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin: 8px 0 0;
+	padding: 0;
+	list-style: none;
+}
+
+.breaktopup-chip-list li,
+.breaktopup-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	max-width: 100%;
+	margin: 0;
+	padding: 3px 9px;
+	background: #f6f7f7;
+	border: 1px solid #dcdcde;
+	border-radius: 999px;
+	color: #2c3338;
+	font-size: 12px;
+	line-height: 1.45;
+	box-sizing: border-box;
+}
+
+.breaktopup-chip-list li code,
+.breaktopup-chip code {
+	padding: 0;
+	background: transparent;
+	font-size: 11px;
+}
+
+/* -------------------------------------------------------------------------
+ * Status badges
+ *
+ * Base class: .breaktopup-badge
+ * Supported aliases:
+ *   .breaktopup-badge-{status}, .breaktopup-badge--{status},
+ *   .breaktopup-status-{status} and a bare status class on the badge.
+ * Statuses: success, partial, failed, pending, review,
+ *           repriced_needs_review (and repriced), unknown,
+ *           awaiting_balance (and awaiting).
+ * ---------------------------------------------------------------------- */
+
+.breaktopup-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	max-width: 100%;
+	padding: 2px 8px;
+	background: #f0f0f1;
+	border: 1px solid #c3c4c7;
+	border-radius: 999px;
+	color: #50575e;
+	font-size: 11px;
+	font-weight: 600;
+	line-height: 1.5;
+	letter-spacing: 0.01em;
+	white-space: nowrap;
+	vertical-align: middle;
+	box-sizing: border-box;
+}
+
+.breaktopup-badge-success,
+.breaktopup-badge--success,
+.breaktopup-badge.breaktopup-status-success,
+.breaktopup-badge.success {
+	background: #edfaef;
+	border-color: #68de7c;
+	color: #007017;
+}
+
+.breaktopup-badge-partial,
+.breaktopup-badge--partial,
+.breaktopup-badge.breaktopup-status-partial,
+.breaktopup-badge.partial {
+	background: #fcf3e6;
+	border-color: #e7a33e;
+	color: #8a4b00;
+}
+
+.breaktopup-badge-failed,
+.breaktopup-badge--failed,
+.breaktopup-badge.breaktopup-status-failed,
+.breaktopup-badge.failed {
+	background: #fcf0f1;
+	border-color: #ffabaf;
+	color: #b32d2e;
+}
+
+.breaktopup-badge-pending,
+.breaktopup-badge--pending,
+.breaktopup-badge.breaktopup-status-pending,
+.breaktopup-badge.pending {
+	background: #f0f6fc;
+	border-color: #72aee6;
+	color: #0969af;
+}
+
+.breaktopup-badge-review,
+.breaktopup-badge--review,
+.breaktopup-badge.breaktopup-status-review,
+.breaktopup-badge.review {
+	background: #f7f2fa;
+	border-color: #c5a8e0;
+	color: #6a3d9a;
+}
+
+.breaktopup-badge-repriced_needs_review,
+.breaktopup-badge--repriced_needs_review,
+.breaktopup-badge-repriced,
+.breaktopup-badge--repriced,
+.breaktopup-badge.breaktopup-status-repriced_needs_review,
+.breaktopup-badge.breaktopup-status-repriced,
+.breaktopup-badge.repriced_needs_review,
+.breaktopup-badge.repriced {
+	background: #e6f6f7;
+	border-color: #6ccfd6;
+	color: #006b73;
+}
+
+.breaktopup-badge-unknown,
+.breaktopup-badge--unknown,
+.breaktopup-badge.breaktopup-status-unknown,
+.breaktopup-badge.unknown {
+	background: #f0f0f1;
+	border-color: #c3c4c7;
+	color: #50575e;
+}
+
+.breaktopup-badge-awaiting_balance,
+.breaktopup-badge--awaiting_balance,
+.breaktopup-badge-awaiting,
+.breaktopup-badge--awaiting,
+.breaktopup-badge.breaktopup-status-awaiting_balance,
+.breaktopup-badge.breaktopup-status-awaiting,
+.breaktopup-badge.awaiting_balance,
+.breaktopup-badge.awaiting {
+	background: #fff8e5;
+	border-color: #e6be5a;
+	color: #7a4b00;
+}
+
+/* -------------------------------------------------------------------------
+ * Name check tools and result cards
+ * ---------------------------------------------------------------------- */
+
+.breaktopup-fieldset {
+	min-width: 0;
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+.breaktopup-fieldset[disabled] {
+	opacity: 0.62;
+}
+
+.breaktopup-fieldset[disabled] .breaktopup-tool-card {
+	background: #fafafa;
+}
+
+.breaktopup-nc-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px;
+	margin-top: 4px;
+}
+
+.breaktopup-nc-grid .breaktopup-tool-card--wide {
+	grid-column: 1 / -1;
+}
+
+.breaktopup-tool-card {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 8px;
+	min-width: 0;
+	padding: 12px 14px;
+	background: #f6f7f7;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+	box-sizing: border-box;
+}
+
+.breaktopup-tool-card h3 {
+	margin: 0;
+	color: #1d2327;
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.breaktopup-tool-card p {
+	margin: 0;
+	color: #50575e;
+	font-size: 12px;
+	line-height: 1.5;
+}
+
+.breaktopup-tool-card label {
+	display: block;
+	width: 100%;
+	margin: 0;
+	color: #2c3338;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.breaktopup-tool-card label input[type="text"],
+.breaktopup-tool-card label select,
+.breaktopup-tool-card > input[type="text"],
+.breaktopup-tool-card > select {
+	display: block;
+	width: 100%;
+	max-width: 100%;
+	margin-top: 4px;
+	box-sizing: border-box;
+}
+
+.breaktopup-tool-card .button {
+	margin: 0;
+	align-self: flex-start;
+}
+
+.breaktopup-nc-fields-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+	gap: 8px 10px;
+	width: 100%;
+}
+
+.breaktopup-nc-fields-grid label {
+	min-width: 0;
+}
+
+.breaktopup-nc-username {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px 8px;
+	margin: 8px 0;
+	padding: 7px 10px;
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+}
+
+.breaktopup-nc-username.breaktopup-nc-found,
+.breaktopup-nc-found {
+	background: #edfaef;
+	border-color: #68de7c;
+}
+
+.breaktopup-nc-label {
+	color: #646970;
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 0.03em;
+	text-transform: uppercase;
+}
+
+.breaktopup-nc-username-value {
+	color: #1d2327;
+	font-size: 14px;
+	font-weight: 600;
+	line-height: 1.4;
+	overflow-wrap: anywhere;
+}
+
+.breaktopup-quota {
+	margin: 8px 0;
+	padding: 8px 10px;
+	background: #f6f7f7;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+}
+
+.breaktopup-quota-title {
+	display: block;
+	margin-bottom: 4px;
+	color: #646970;
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 0.03em;
+	text-transform: uppercase;
+}
+
+.breaktopup-quota-items {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 5px 16px;
+}
+
+.breaktopup-quota-item {
+	color: #2c3338;
+	font-size: 12px;
+	line-height: 1.5;
+	white-space: nowrap;
+}
+
+.breaktopup-quota-label {
+	margin-right: 3px;
+	color: #646970;
+}
+
+.breaktopup-result-card {
+	margin: 0;
+	padding: 12px 14px;
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-left: 4px solid #2271b1;
+	border-radius: 4px;
+	box-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+	box-sizing: border-box;
+}
+
+.breaktopup-result-card--success {
+	border-left-color: #00a32a;
+}
+
+.breaktopup-result-card--warning {
+	border-left-color: #dba617;
+}
+
+.breaktopup-result-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.breaktopup-result-title {
+	flex: 1 1 200px;
+	color: #1d2327;
+	font-size: 14px;
+	font-weight: 600;
+	line-height: 1.45;
+}
+
+.breaktopup-result-badges {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+}
+
+.breaktopup-nc-summary {
+	margin-top: 10px;
+}
+
+/* -------------------------------------------------------------------------
+ * Diagnostics tables
+ * ---------------------------------------------------------------------- */
+
+.breaktopup-status-table {
+	width: 100%;
+	margin: 10px 0 0;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+	border-collapse: separate;
+	border-spacing: 0;
+	overflow: hidden;
+	color: #2c3338;
+	font-size: 13px;
+	line-height: 1.5;
+	box-sizing: border-box;
+}
+
+.breaktopup-status-table th,
+.breaktopup-status-table td {
+	padding: 9px 12px;
+	border-bottom: 1px solid #f0f0f1;
+	font-size: 13px;
+	line-height: 1.5;
+	text-align: left;
+	vertical-align: top;
+}
+
+.breaktopup-status-table th {
+	width: 220px;
+	background: #f6f7f7;
+	color: #2c3338;
+	font-weight: 600;
+}
+
+.breaktopup-status-table tbody tr:last-child th,
+.breaktopup-status-table tbody tr:last-child td {
+	border-bottom: 0;
+}
+
+.breaktopup-status-table td > code {
+	margin: 1px 0;
+}
+
+.breaktopup-status-table .breaktopup-badge {
+	margin: 1px 0;
+	white-space: normal;
+	overflow-wrap: anywhere;
+	text-align: left;
+}
+
+.breaktopup-nc-summary th {
+	width: auto;
+}
+
+/* -------------------------------------------------------------------------
+ * Order list column, order meta box and order action buttons
+ * ---------------------------------------------------------------------- */
+
+.wp-list-table th[class*="column-bt_"],
+.wp-list-table td[class*="column-bt_"],
+.wp-list-table th[class*="column-breaktopup"],
+.wp-list-table td[class*="column-breaktopup"] {
+	width: 150px;
+	vertical-align: top;
+}
+
+.wp-list-table td[class*="column-bt_"] .breaktopup-badge,
+.wp-list-table td[class*="column-breaktopup"] .breaktopup-badge {
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+.breaktopup-order-badges,
+.breaktopup-col-status {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+}
+
+.breaktopup-col-count {
+	display: inline-block;
+	margin-left: 2px;
+	padding: 1px 6px;
+	border-radius: 10px;
+	background: #f0f0f1;
+	color: #50575e;
+	font-size: 11px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.breaktopup-col-empty {
+	color: #8c8f94;
+}
+
+.breaktopup-order-meta-box,
+.breaktopup-order-meta,
+.breaktopup-order-box,
+.breaktopup-meta-box {
+	color: #2c3338;
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.breaktopup-order-meta-box .inside,
+.breaktopup-order-meta .inside,
+.breaktopup-order-box .inside,
+.breaktopup-meta-box .inside {
+	margin: 0;
+	padding: 12px;
+}
+
+.breaktopup-order-items > * + *,
+.breaktopup-order-list > * + *,
+.breaktopup-order-meta > * + * {
+	margin-top: 10px;
+}
+
+.breaktopup-order-item,
+.breaktopup-order-meta-item,
+.breaktopup-order-line,
+.breaktopup-meta-item,
+.breaktopup-item-card {
+	margin: 0;
+	padding: 10px 12px;
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+	box-sizing: border-box;
+}
+
+.breaktopup-order-item-header,
+.breaktopup-order-item-head,
+.breaktopup-order-head,
+.breaktopup-item-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px 8px;
+	margin-bottom: 8px;
+	padding-bottom: 6px;
+	border-bottom: 1px solid #f0f0f1;
+}
+
+.breaktopup-item-header-badges {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+
+.breaktopup-item-id {
+	color: #646970;
+	font-size: 12px;
+	font-weight: 400;
+}
+
+.breaktopup-reference-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 8px;
+	margin: 0 0 8px;
+	padding: 7px 10px;
+	background: #f0f6fc;
+	border: 1px solid #c5d9ed;
+	border-radius: 4px;
+}
+
+.breaktopup-reference-label {
+	color: #1d2327;
+	font-size: 12px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+}
+
+.breaktopup-reference-value {
+	padding: 1px 6px;
+	background: #fff;
+	border: 1px solid #c5d9ed;
+	border-radius: 3px;
+	font-family: Consolas, Monaco, "Courier New", monospace;
+	font-size: 12px;
+	font-weight: 600;
+	word-break: break-all;
+}
+
+.breaktopup-item-table {
+	margin: 0;
+	border-collapse: collapse;
+}
+
+.breaktopup-item-table th {
+	width: 34%;
+	padding: 6px 10px;
+	font-weight: 600;
+	color: #50575e;
+	vertical-align: top;
+}
+
+.breaktopup-item-table td {
+	padding: 6px 10px;
+	overflow-wrap: anywhere;
+	vertical-align: top;
+}
+
+.breaktopup-order-item-title,
+.breaktopup-item-title {
+	margin: 0;
+	color: #1d2327;
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.breaktopup-order-item-grid,
+.breaktopup-order-grid,
+.breaktopup-order-meta-grid,
+.breaktopup-meta-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+	gap: 4px 14px;
+	margin: 0;
+}
+
+.breaktopup-order-item-grid dt,
+.breaktopup-order-meta-grid dt,
+.breaktopup-meta-grid dt,
+.breaktopup-order-item-field .label,
+.breaktopup-meta-label {
+	margin: 0;
+	color: #646970;
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 0.03em;
+	text-transform: uppercase;
+}
+
+.breaktopup-order-item-grid dd,
+.breaktopup-order-meta-grid dd,
+.breaktopup-meta-grid dd,
+.breaktopup-meta-value {
+	margin: 0 0 4px;
+	color: #1d2327;
+	overflow-wrap: anywhere;
+}
+
+.breaktopup-order-item-field,
+.breaktopup-order-field,
+.breaktopup-order-meta-row,
+.breaktopup-meta-row {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 3px 6px;
+	padding: 3px 0;
+	border-bottom: 1px dashed #f0f0f1;
+}
+
+.breaktopup-order-item-field:last-child,
+.breaktopup-order-field:last-child,
+.breaktopup-order-meta-row:last-child,
+.breaktopup-meta-row:last-child {
+	border-bottom: 0;
+}
+
+.breaktopup-order-item-actions,
+.breaktopup-order-actions,
+.breaktopup-order-meta-actions,
+.breaktopup-meta-actions,
+.breaktopup-item-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	margin-top: 10px;
+	padding-top: 8px;
+	border-top: 1px solid #f0f0f1;
+}
+
+.breaktopup-order-item-actions .button,
+.breaktopup-order-actions .button,
+.breaktopup-order-meta-actions .button,
+.breaktopup-meta-actions .button,
+.breaktopup-item-actions .button,
+.breaktopup-order-action {
+	margin: 0;
+}
+
+.breaktopup-btn-danger {
+	border-color: #b32d2e !important;
+	color: #b32d2e !important;
+	background: #fff !important;
+}
+
+.breaktopup-btn-danger:hover,
+.breaktopup-btn-danger:focus {
+	border-color: #8a2424 !important;
+	color: #8a2424 !important;
+	background: #fcf0f1 !important;
+}
+
+.breaktopup-order-action {
+	white-space: nowrap;
+}
+
+.breaktopup-order-action[aria-busy="true"],
+.breaktopup-order-action:disabled {
+	opacity: 0.68;
+	cursor: progress;
+}
+
+.breaktopup-order-action-status {
+	display: inline-flex;
+	align-items: center;
+	max-width: 100%;
+	margin-left: 4px;
+	color: #50575e;
+	font-size: 12px;
+	line-height: 1.45;
+	vertical-align: middle;
+	overflow-wrap: anywhere;
+}
+
+.breaktopup-order-action-status:empty {
+	display: none;
+}
+
+.breaktopup-order-action-status.is-working {
+	color: #2271b1;
+}
+
+.breaktopup-order-action-status.is-success {
+	color: #007017;
+	font-weight: 600;
+}
+
+.breaktopup-order-action-status.is-error {
+	color: #b32d2e;
+	font-weight: 600;
+}
+
+.breaktopup-order-codes,
+.breaktopup-order-item-codes,
+.breaktopup-order-code-list,
+.breaktopup-item-codes {
+	margin: 8px 0 0;
+	padding: 8px 10px;
+	background: #f6f7f7;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+}
+
+.breaktopup-codes-title {
+	margin: 0 0 6px;
+	color: #1d2327;
+	font-size: 12px;
+	font-weight: 600;
+}
+
+.breaktopup-code-item + .breaktopup-code-item {
+	margin-top: 4px;
+}
+
+.breaktopup-order-codes code,
+.breaktopup-order-item-codes code,
+.breaktopup-order-code-list code,
+.breaktopup-code-full {
+	display: inline-block;
+	margin: 2px 0;
+	padding: 2px 6px;
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 3px;
+	font-family: Consolas, Monaco, "Courier New", monospace;
+	font-size: 12px;
+	word-break: break-all;
+}
+
+.breaktopup-order-error,
+.breaktopup-order-item-error {
+	margin: 8px 0 0;
+	padding: 6px 9px;
+	background: #fcf0f1;
+	border-left: 3px solid #d63638;
+	border-radius: 2px;
+	color: #8a2424;
+	font-size: 12px;
+	line-height: 1.45;
+}
+
+.breaktopup-order-reference {
+	font-family: Consolas, Monaco, "Courier New", monospace;
+	font-size: 12px;
+	word-break: break-all;
+}
+
+.breaktopup-order-meta-box .breaktopup-code,
+.breaktopup-order-meta .breaktopup-code,
+.breaktopup-order-box .breaktopup-code,
+.breaktopup-meta-box .breaktopup-code {
+	white-space: normal;
+	word-break: break-all;
+}
+
+.breaktopup-order-meta-box .breaktopup-copy-row,
+.breaktopup-order-meta .breaktopup-copy-row,
+.breaktopup-order-box .breaktopup-copy-row,
+.breaktopup-meta-box .breaktopup-copy-row {
+	margin: 4px 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Responsive
+ * ---------------------------------------------------------------------- */
+
+@media screen and (max-width: 960px) {
+	.breaktopup-nc-grid {
+		grid-template-columns: 1fr;
+	}
+
+	.breaktopup-nc-grid .breaktopup-tool-card--wide {
+		grid-column: auto;
+	}
+}
+
+@media screen and (max-width: 782px) {
+	.breaktopup-save-bar {
+		top: 46px;
+	}
+
+	.breaktopup-settings-wrap .form-table > tbody > tr > th,
+	.breaktopup-settings-wrap .form-table > tbody > tr > td {
+		display: block;
+		width: auto;
+		padding: 0;
+	}
+
+	.breaktopup-settings-wrap .form-table > tbody > tr > th {
+		padding-top: 12px;
+		padding-bottom: 4px;
+	}
+
+	.breaktopup-settings-wrap .form-table > tbody > tr > td {
+		padding-top: 0;
+		padding-bottom: 10px;
+	}
+
+	.breaktopup-settings-wrap .form-table td > .breaktopup-inline-check {
+		margin-bottom: 6px;
+	}
+
+	.breaktopup-tabs {
+		flex-wrap: nowrap;
+		overflow-x: auto;
+		-webkit-overflow-scrolling: touch;
+	}
+
+	.breaktopup-tab {
+		flex: 0 0 auto;
+	}
+
+	.breaktopup-card {
+		padding: 14px;
+	}
+
+	.breaktopup-status-table,
+	.breaktopup-status-table tbody,
+	.breaktopup-status-table tr,
+	.breaktopup-status-table th,
+	.breaktopup-status-table td {
+		display: block;
+		width: auto;
+	}
+
+	.breaktopup-status-table tr {
+		border-bottom: 1px solid #dcdcde;
+	}
+
+	.breaktopup-status-table tbody tr:last-child {
+		border-bottom: 0;
+	}
+
+	.breaktopup-status-table th {
+		padding: 9px 12px 2px;
+		background: transparent;
+		border-bottom: 0;
+	}
+
+	.breaktopup-status-table td {
+		padding: 0 12px 9px;
+		border-bottom: 0;
+	}
+}
+
+@media screen and (max-width: 600px) {
+	.breaktopup-save-bar {
+		position: static;
+	}
+
+	.breaktopup-tabs {
+		padding-left: 0;
+	}
+
+	.breaktopup-tab {
+		padding: 8px 10px;
+		font-size: 12px;
+	}
+
+	.breaktopup-card {
+		padding: 12px;
+	}
+
+	.breaktopup-inline-field input[type="text"] {
+		flex: 1 1 100%;
+		min-width: 0;
+	}
+
+	.breaktopup-save-bar .button-hero {
+		width: 100%;
+	}
+}
+
+/* -------------------------------------------------------------------------
+ * One-Click Setup & Attach Modals
+ * ---------------------------------------------------------------------- */
+
+.breaktopup-filter-bar {
+	margin: 10px 0 8px;
+}
+
+.breaktopup-filter-bar input[type="search"] {
+	max-width: 380px;
+	width: 100%;
+}
+
+.breaktopup-modal-backdrop {
+	position: fixed;
+	inset: 0;
+	z-index: 100100;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 20px;
+	background: rgba(16, 24, 40, 0.55);
+}
+
+.breaktopup-modal-backdrop[hidden] {
+	display: none !important;
+}
+
+.breaktopup-modal {
+	width: 100%;
+	max-width: 780px;
+	max-height: 88vh;
+	display: flex;
+	flex-direction: column;
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 6px;
+	box-shadow: 0 18px 48px rgba(0, 0, 0, 0.24);
+	overflow: hidden;
+}
+
+.breaktopup-modal-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 14px 18px;
+	background: #f6f7f7;
+	border-bottom: 1px solid #dcdcde;
+}
+
+.breaktopup-modal-title {
+	margin: 0;
+	font-size: 15px;
+	font-weight: 600;
+	color: #1d2327;
+}
+
+.breaktopup-modal-close {
+	border: 0;
+	background: transparent;
+	font-size: 22px;
+	line-height: 1;
+	color: #646970;
+	cursor: pointer;
+	padding: 2px 6px;
+}
+
+.breaktopup-modal-close:hover {
+	color: #1d2327;
+}
+
+.breaktopup-modal-body {
+	padding: 16px 18px;
+	overflow-y: auto;
+}
+
+.breaktopup-modal-prompt {
+	margin: 0 0 10px;
+	font-size: 13px;
+}
+
+.breaktopup-modal-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-bottom: 14px;
+}
+
+.breaktopup-modal-field {
+	margin-bottom: 12px;
+}
+
+.breaktopup-modal-field label {
+	display: block;
+	margin-bottom: 4px;
+}
+
+.breaktopup-modal-grid-2 {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+	gap: 10px 14px;
+}
+
+.breaktopup-modal-checks {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	margin: 10px 0 14px;
+}
+
+.breaktopup-modal-scroll {
+	max-height: 280px;
+	overflow-y: auto;
+	margin-bottom: 12px;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+}
+
+.breaktopup-modal-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+	padding-top: 8px;
+	border-top: 1px solid #f0f0f1;
+}
