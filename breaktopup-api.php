@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: BreakTopup for WooCommerce
- * Plugin URI: https://breaktopup.com/developer
- * Description: Automated digital fulfillment for WooCommerce using the BreakTopup Reseller API (game top-ups, vouchers and email delivery).
+ * Plugin URI: https://github.com/Emoncht/Break-topup-Api-intigration-for-Woocommerce
+ * Description: Automated game top-up, prepaid voucher, and digital code fulfillment for WooCommerce powered by the BreakTopup Reseller API — with one-click product/variation attaching, automatic USD-to-BDT pricing, scheduled stock sync, and HMAC-signed webhooks.
  * Version: 1.1.0
  * Author: BreakTopup
  * Author URI: https://breaktopup.com
